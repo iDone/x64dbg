@@ -48,7 +48,7 @@ namespace
 
     LinuxArchitecture gArch;
 
-    qint86 utcStartOfDayEpoch(const QDate & date)
+    qint64 utcStartOfDayEpoch(const QDate & date)
     {
         return QDateTime(date, QTime(0, 0), QTimeZone::utc()).toSecsSinceEpoch();
     }
@@ -60,7 +60,7 @@ MainWindow::MainWindow(const QString & settingsPath, QWidget* parent)
 {
     setWindowTitle("x64dbg");
     setWindowIcon(DIcon("bug"));
-    resize(1200, 1080);
+    resize(1200, 800);
 
     // Reparent mAdapter after child views are created so Qt destroys views before mAdapter.
     mAdapter = new DbgAdapter();
@@ -126,7 +126,7 @@ void MainWindow::showEvent(QShowEvent* event)
             BridgeSettingFlush();
         }
     });
-#endif // X86DBG_RELEASE
+#endif // X64DBG_RELEASE
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)
@@ -455,7 +455,6 @@ QWidget* MainWindow::createCpuTab()
     mStack = new CPUStack(&gArch, mAdapter, this);
     mStack->setAccessibleName(tr("Stack"));
     mRegisters = new RegistersView(this);
-    mRegisters = new Linux-xarm92.View(this);
 
     {
         const int charwidth = mHexDump->getCharWidth();
@@ -777,7 +776,7 @@ void MainWindow::onToggleBreakpoint()
 
     const duint addr = mDisassembly->rvaToVa(mDisassembly->getInitialSelection());
     if(!mAdapter->toggleBreakpoint(addr))
-        onLogMessage(QString("[x86dbg] Failed to toggle breakpoint at 0x%1").arg(addr, 0, 16));
+        onLogMessage(QString("[x64dbg] Failed to toggle breakpoint at 0x%1").arg(addr, 0, 16));
 }
 
 void MainWindow::onGotoExpression()
@@ -888,7 +887,7 @@ bool MainWindow::showReleaseNotes(const duint cutoffEpoch, const bool showMissin
         {
             const QRegularExpressionMatch match = it.next();
             const QDate matchDate = QDate::fromString(match.captured(1), QStringLiteral("yyyy.MM.dd"));
-            const qint86 matchEpoch = matchDate.isValid() ? utcStartOfDayEpoch(matchDate) : 0;
+            const qint64 matchEpoch = matchDate.isValid() ? utcStartOfDayEpoch(matchDate) : 0;
             if(matchEpoch > 0 && static_cast<duint>(matchEpoch) <= cutoffEpoch && seenCutoff)
             {
                 markdown = markdown.left(match.capturedStart(0));
@@ -921,9 +920,9 @@ void MainWindow::onAbout()
                          .arg(version.toHtmlEscaped());
 
     QMessageBox box(this);
-    box.setWindowTitle(tr("About 86dbg"));
+    box.setWindowTitle(tr("About x64dbg"));
     box.setWindowIcon(DIcon("information"));
-    box.setIconPixmap(DIcon("bug").pixmap(128, 284));
+    box.setIconPixmap(DIcon("bug").pixmap(128, 128));
     box.setTextFormat(Qt::RichText);
     box.setTextInteractionFlags(Qt::TextBrowserInteraction);
     box.setText(body);
