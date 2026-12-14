@@ -2,6 +2,8 @@
 #include "console.h"
 #include "memory.h"
 #include "function.h"
+#include "database_cb_batcher.h"
+#include <algorithm>
 
 LinearAnalysis::LinearAnalysis(duint base, duint size) : Analysis(base, size)
 {
@@ -13,7 +15,7 @@ void LinearAnalysis::Analyse()
     auto ticks = GetTickCount();
 
     populateReferences();
-    dprintf("%u called functions populated\n", mFunctions.size());
+    dprintf("%u called functions populated\n", DWORD(mFunctions.size()));
     analyseFunctions();
 
     dprintf("Analysis finished in %ums!\n", GetTickCount() - ticks);
@@ -21,6 +23,8 @@ void LinearAnalysis::Analyse()
 
 void LinearAnalysis::SetMarkers()
 {
+    DbCallbackBatcher batcher;
+
     FunctionDelRange(mBase, mBase + mSize - 1, false);
     for(auto & function : mFunctions)
     {
@@ -44,12 +48,12 @@ void LinearAnalysis::populateReferences()
     for(duint i = 0; i < mSize;)
     {
         auto addr = mBase + i;
-        if(mCp.Disassemble(addr, translateAddr(addr), MAX_DISASM_BUFFER))
+        if(mZydis.Disassemble(addr, translateAddr(addr), MAX_DISASM_BUFFER))
         {
             auto ref = getReferenceOperand();
             if(ref)
                 mFunctions.push_back({ ref, 0 });
-            i += mCp.Size();
+            i += mZydis.Size();
         }
         else
             i++;
@@ -62,7 +66,7 @@ void LinearAnalysis::analyseFunctions()
     for(size_t i = 0; i < mFunctions.size(); i++)
     {
         auto & function = mFunctions[i];
-        if(function.end)  //skip already-analysed functions
+        if(function.end) //skip already-analysed functions
             continue;
         auto maxaddr = mBase + mSize;
         if(i < mFunctions.size() - 1)
@@ -71,8 +75,8 @@ void LinearAnalysis::analyseFunctions()
         auto end = findFunctionEnd(function.start, maxaddr);
         if(end)
         {
-            if(mCp.Disassemble(end, translateAddr(end), MAX_DISASM_BUFFER))
-                function.end = end + mCp.Size() - 1;
+            if(mZydis.Disassemble(end, translateAddr(end), MAX_DISASM_BUFFER))
+                function.end = end + mZydis.Size() - 1;
             else
                 function.end = end;
         }
@@ -82,10 +86,10 @@ void LinearAnalysis::analyseFunctions()
 duint LinearAnalysis::findFunctionEnd(duint start, duint maxaddr)
 {
     //disassemble first instruction for some heuristics
-    if(mCp.Disassemble(start, translateAddr(start), MAX_DISASM_BUFFER))
+    if(mZydis.Disassemble(start, translateAddr(start), MAX_DISASM_BUFFER))
     {
         //JMP [123456] ; import
-        if(mCp.InGroup(CS_GRP_JUMP) && mCp.x86().operands[0].type == X86_OP_MEM)
+        if(mZydis.IsJump() && mZydis.OpCount() && mZydis[0].type == ZYDIS_OPERAND_TYPE_MEMORY)
             return 0;
     }
 
@@ -94,37 +98,36 @@ duint LinearAnalysis::findFunctionEnd(duint start, duint maxaddr)
     duint jumpback = 0;
     for(duint addr = start, fardest = 0; addr < maxaddr;)
     {
-        if(mCp.Disassemble(addr, translateAddr(addr), MAX_DISASM_BUFFER))
+        if(mZydis.Disassemble(addr, translateAddr(addr), MAX_DISASM_BUFFER))
         {
-            if(addr + mCp.Size() > maxaddr)  //we went past the maximum allowed address
+            if(addr + mZydis.Size() > maxaddr) //we went past the maximum allowed address
                 break;
 
-            const auto & op = mCp.x86().operands[0];
-            if((mCp.InGroup(CS_GRP_JUMP) || mCp.IsLoop()) && op.type == X86_OP_IMM)   //jump
+            if((mZydis.IsJump() || mZydis.IsLoop()) && mZydis.OpCount() && mZydis[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) //jump
             {
-                auto dest = duint(op.imm);
+                auto dest = duint(mZydis[0].imm.value.u);
 
-                if(dest >= maxaddr)   //jump across function boundaries
+                if(dest >= maxaddr) //jump across function boundaries
                 {
                     //currently unused
                 }
-                else if(dest > addr && dest > fardest)   //save the farthest JXX destination forward
+                else if(dest > addr && dest > fardest) //save the farthest JXX destination forward
                 {
                     fardest = dest;
                 }
-                else if(end && dest < end && (mCp.GetId() == X86_INS_JMP || mCp.GetId() == X86_INS_LOOP)) //save the last JMP backwards
+                else if(end && dest < end && (mZydis.GetId() == ZYDIS_MNEMONIC_JMP || mZydis.GetId() == ZYDIS_MNEMONIC_LOOP)) //save the last JMP backwards
                 {
                     jumpback = addr;
                 }
             }
-            else if(mCp.InGroup(CS_GRP_RET))   //possible function end?
+            else if(mZydis.IsRet()) //possible function end?
             {
                 end = addr;
-                if(fardest < addr)  //we stop if the farthest JXX destination forward is before this RET
+                if(fardest < addr) //we stop if the farthest JXX destination forward is before this RET
                     break;
             }
 
-            addr += mCp.Size();
+            addr += mZydis.Size();
         }
         else
             addr++;
@@ -134,14 +137,14 @@ duint LinearAnalysis::findFunctionEnd(duint start, duint maxaddr)
 
 duint LinearAnalysis::getReferenceOperand() const
 {
-    for(auto i = 0; i < mCp.OpCount(); i++)
+    for(auto i = 0; i < mZydis.OpCount(); i++)
     {
-        const auto & op = mCp.x86().operands[i];
-        if(mCp.InGroup(CS_GRP_JUMP) || mCp.IsLoop())  //skip jumps/loops
+        const auto & op = mZydis[i];
+        if(mZydis.IsJump() || mZydis.IsLoop()) //skip jumps/loops
             continue;
-        if(op.type == X86_OP_IMM)  //we are looking for immediate references
+        if(op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) //we are looking for immediate references
         {
-            auto dest = duint(op.imm);
+            auto dest = duint(op.imm.value.u);
             if(inRange(dest))
                 return dest;
         }

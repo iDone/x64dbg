@@ -2,6 +2,9 @@
 #define TRACERECORD_H
 #include "_global.h"
 #include "_dbgfunctions.h"
+#include "debugger.h"
+#include "jansson/jansson_x64dbg.h"
+#include <zydis_wrapper.h>
 
 class TraceRecordManager
 {
@@ -12,6 +15,7 @@ public:
         InstructionHeading = 1,
         InstructionTailing = 2,
         InstructionOverlapped = 3, // The byte was executed with differing instruction base addresses
+        Unknown = 4,
         DataByte,  // This and the following is not implemented yet.
         DataWord,
         DataDWord,
@@ -51,20 +55,27 @@ public:
 
     void TraceExecute(duint address, duint size);
     //void TraceAccess(duint address, unsigned char size, TraceRecordByteType accessType);
+    void TraceExecuteRecord(const Zydis & newInstruction);
+    void FlushTraceExecuteRecord();
 
     unsigned int getHitCount(duint address);
     TraceRecordByteType getByteType(duint address);
     void increaseInstructionCounter();
 
+    bool isTraceRecordingEnabled();
+    bool enableTraceRecording(bool enabled, const char* fileName);
+
     void saveToDb(JSON root);
     void loadFromDb(JSON root);
 private:
+    // An enumerated value indicating this byte is either start of instruction, middle of instruction, end of instruction, or part of overlapped instruction.
     enum TraceRecordByteType_2bit
     {
         _InstructionBody = 0,
         _InstructionHeading = 1,
         _InstructionTailing = 2,
-        _InstructionOverlapped = 3
+        _InstructionOverlapped = 3,
+        _Unknown = 4 // Never recorded, unknown
     };
 
     struct TraceRecordPage
@@ -75,20 +86,37 @@ private:
         unsigned int moduleIndex;
     };
 
+    typedef union _REGDUMPWORD
+    {
+        REGDUMP registers;
+        // 172 qwords on x64, 216 dwords on x86. Almost no space left for AVX512
+        // strip off lastStatus and 128 bytes of lastError.name member.
+        duint regword[(FIELD_OFFSET(REGDUMP, lastError) + sizeof(DWORD)) / sizeof(duint)];
+    } REGDUMPWORD;
+
     //Key := page base, value := trace record raw data
     std::unordered_map<duint, TraceRecordPage> TraceRecord;
     std::vector<std::string> ModuleNames;
-    unsigned int getModuleIndex(std::string moduleName);
-    unsigned int instructionCounter;
+    unsigned int getModuleIndex(const String & moduleName);
+    unsigned int instructionCounter = 0;
+
+    bool rtEnabled = false;
+    bool rtPrevInstAvailable = false;
+    HANDLE rtFile = nullptr;
+
+    REGDUMPWORD rtOldContext;
+    bool rtOldContextChanged[(FIELD_OFFSET(REGDUMP, lastError) + sizeof(DWORD)) / sizeof(duint)];
+    DWORD rtOldThreadId;
+    bool rtNeedThreadId;
+    duint rtOldMemory[32];
+    duint rtOldMemoryAddress[32];
+    char rtOldOpcode[16];
+    unsigned int rtRecordedInstructions;
+    unsigned char rtOldOpcodeSize;
+    unsigned char rtOldMemoryArrayCount;
 };
 
 extern TraceRecordManager TraceRecord;
-void _dbg_dbgtraceexecute(duint CIP);
-
-//exported to bridge
-unsigned int _dbg_dbggetTraceRecordHitCount(duint address);
-TRACERECORDBYTETYPE _dbg_dbggetTraceRecordByteType(duint address);
-bool _dbg_dbgsetTraceRecordType(duint pageAddress, TRACERECORDTYPE type);
-TRACERECORDTYPE _dbg_dbggetTraceRecordType(duint pageAddress);
+void dbgtraceexecute(duint CIP);
 
 #endif // TRACERECORD_H

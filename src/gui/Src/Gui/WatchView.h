@@ -1,7 +1,6 @@
-#ifndef WATCHVIEW_H
-#define WATCHVIEW_H
+#pragma once
+
 #include "StdTable.h"
-#include "MenuBuilder.h"
 
 class CPUMultiDump;
 
@@ -11,8 +10,8 @@ class WatchView : public StdTable
 public:
     WatchView(CPUMultiDump* parent);
 
-    QString paintContent(QPainter* painter, dsint rowBase, int rowOffset, int col, int x, int y, int w, int h);
-    void updateColors();
+    QString paintContent(QPainter* painter, duint row, duint col, int x, int y, int w, int h) override;
+    void updateColors() override;
 
 public slots:
     void contextMenuSlot(const QPoint & event);
@@ -21,11 +20,17 @@ public slots:
     void delWatchSlot();
     void renameWatchSlot();
     void editWatchSlot();
+    void modifyWatchSlot();
     void watchdogDisableSlot();
     void watchdogChangedSlot();
     void watchdogUnchangedSlot();
     void watchdogIsTrueSlot();
     void watchdogIsFalseSlot();
+    void setTypeUintSlot();
+    void setTypeIntSlot();
+    void setTypeFloatSlot();
+    void setTypeAsciiSlot();
+    void setTypeUnicodeSlot();
 
 protected:
     void setupContextMenu();
@@ -35,6 +40,15 @@ protected:
     MenuBuilder* mMenu;
     QPen mWatchTriggeredColor;
     QBrush mWatchTriggeredBackgroundColor;
-};
 
-#endif // WATCHVIEW_H
+private:
+    enum
+    {
+        ColName = 0,
+        ColExpr,
+        ColValue,
+        ColType,
+        ColWatchdog,
+        ColId
+    };
+};

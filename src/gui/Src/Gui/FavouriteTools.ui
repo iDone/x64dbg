@@ -14,8 +14,8 @@
    <string>Favourites</string>
   </property>
   <property name="windowIcon">
-   <iconset resource="../../resource.qrc">
-    <normaloff>:/icons/images/star.png</normaloff>:/icons/images/star.png</iconset>
+   <iconset theme="star" resource="../../resource.qrc">
+    <normaloff>:/Default/icons/star.png</normaloff>:/Default/icons/star.png</iconset>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
    <item>
@@ -37,6 +37,13 @@
           <widget class="QPushButton" name="btnAddFavouriteTool">
            <property name="text">
             <string>&amp;Add...</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="btnEditFavouriteTool">
+           <property name="text">
+            <string>&amp;Edit</string>
            </property>
           </widget>
          </item>
@@ -90,6 +97,13 @@
           </widget>
          </item>
          <item>
+          <widget class="QPushButton" name="btnEditFavouriteScript">
+           <property name="text">
+            <string>&amp;Edit</string>
+           </property>
+          </widget>
+         </item>
+         <item>
           <widget class="QPushButton" name="btnRemoveFavouriteScript">
            <property name="text">
             <string>&amp;Remove</string>
@@ -139,6 +153,13 @@
           </widget>
          </item>
          <item>
+          <widget class="QPushButton" name="btnEditFavouriteCommand">
+           <property name="text">
+            <string>&amp;Edit</string>
+           </property>
+          </widget>
+         </item>
+         <item>
           <widget class="QPushButton" name="btnRemoveFavouriteCommand">
            <property name="text">
             <string>&amp;Remove</string>
@@ -173,6 +194,13 @@
      <layout class="QHBoxLayout" name="horizontalLayout_5">
       <item>
        <widget class="ShortcutEdit" name="shortcutEdit"/>
+      </item>
+      <item>
+       <widget class="QPushButton" name="btnClearShortcut">
+        <property name="text">
+         <string>Clear</string>
+        </property>
+       </widget>
       </item>
      </layout>
     </widget>

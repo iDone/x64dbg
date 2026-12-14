@@ -1,12 +1,11 @@
 #ifndef _TASKTHREAD_H
 #define _TASKTHREAD_H
-#include "_global.h"
-#include <thread>
 
-#include <cstddef>
+#include "_global.h"
+
+#include <thread>
 #include <tuple>
 #include <type_traits>
-#include <utility>
 
 const size_t TASK_THREAD_DEFAULT_SLEEP_TIME = 100;
 template <typename F, typename... Args>
@@ -16,7 +15,7 @@ protected:
     F fn;
     std::tuple<Args...> args;
     bool active = true;
-    std::thread thread;
+    HANDLE hThread;
     CRITICAL_SECTION access;
     HANDLE wakeupSemaphore;
 
@@ -32,8 +31,8 @@ protected:
     virtual void ResetArgs() { }
 public:
     void WakeUp(Args...);
-    TaskThread_(F, size_t minSleepTimeMs = TASK_THREAD_DEFAULT_SLEEP_TIME);
-    ~TaskThread_();
+    explicit TaskThread_(F, size_t minSleepTimeMs = TASK_THREAD_DEFAULT_SLEEP_TIME);
+    virtual ~TaskThread_();
 };
 
 template <typename F>
@@ -41,26 +40,19 @@ class StringConcatTaskThread_ : public TaskThread_<F, std::string>
 {
     virtual std::tuple<std::string> CompressArguments(std::string && msg) override
     {
-        std::get<0>(args) += msg;
-        return args;
+        std::get<0>(this->args) += msg;
+        return this->args;
     }
 
     // Reset called after we latch in a value
-    virtual void ResetArgs()
+    void ResetArgs() override
     {
-        std::get<0>(args).resize(0);
+        std::get<0>(this->args).resize(0);
     }
 public:
-    StringConcatTaskThread_(F fn, size_t minSleepTimeMs = TASK_THREAD_DEFAULT_SLEEP_TIME) : TaskThread_(fn, minSleepTimeMs) {}
+    explicit StringConcatTaskThread_(F fn, size_t minSleepTimeMs = TASK_THREAD_DEFAULT_SLEEP_TIME)
+        : TaskThread_<F, std::string>(fn, minSleepTimeMs) {}
 };
-
-template <typename F>
-static inline TaskThread_<F> MakeTaskThread(F f, size_t minSleepTimeMs = TASK_THREAD_DEFAULT_SLEEP_TIME)
-{
-    return TaskThread_<F>(f, minSleepTimeMs);
-}
-
-typedef TaskThread_<LPTHREAD_START_ROUTINE, void*> TaskThread;
 
 // using aliases for cleaner syntax
 template<class T> using Invoke = typename T::type;
@@ -86,7 +78,7 @@ template<> struct gen_seq<1> : seq<0> {};
 
 #define DECLTYPE_AND_RETURN( eval ) -> decltype ( eval ) { return eval; }
 
-template<typename F, typename Tuple, size_t ...S>
+template<typename F, typename Tuple, unsigned ...S>
 auto apply_tuple_impl(F && fn, Tuple && t, const seq<S...> &)
 DECLTYPE_AND_RETURN(std::forward<F>(fn)(std::get<S>(std::forward<Tuple>(t))...));
 
@@ -105,60 +97,62 @@ std::tuple<Args...> TaskThread_<F, Args...>::CompressArguments(Args && ... _args
 
 template <typename F, typename... Args> void TaskThread_<F, Args...>::WakeUp(Args... _args)
 {
-    wakeups++;
-    EnterCriticalSection(&access);
-    args = CompressArguments(std::forward<Args>(_args)...);
-    LeaveCriticalSection(&access);
+    ++this->wakeups;
+    EnterCriticalSection(&this->access);
+    this->args = CompressArguments(std::forward<Args>(_args)...);
+    LeaveCriticalSection(&this->access);
     // This will fail silently if it's redundant, which is what we want.
-    ReleaseSemaphore(wakeupSemaphore, 1, 0);
+    ReleaseSemaphore(this->wakeupSemaphore, 1, nullptr);
 }
 
 template <typename F, typename... Args> void TaskThread_<F, Args...>::Loop()
 {
     std::tuple<Args...> argLatch;
-    while(active)
+    while(this->active)
     {
-        WaitForSingleObject(wakeupSemaphore, INFINITE);
+        WaitForSingleObject(this->wakeupSemaphore, INFINITE);
 
-        EnterCriticalSection(&access);
-        argLatch = args;
-        ResetArgs();
-        LeaveCriticalSection(&access);
+        EnterCriticalSection(&this->access);
+        argLatch = this->args;
+        this->ResetArgs();
+        LeaveCriticalSection(&this->access);
 
-        if(active)
+        if(this->active)
         {
-            apply_from_tuple(fn, argLatch);
-            std::this_thread::sleep_for(std::chrono::milliseconds(minSleepTimeMs));
-            execs++;
+            apply_from_tuple(this->fn, argLatch);
+            Sleep((DWORD)this->minSleepTimeMs);
+            ++this->execs;
         }
     }
 }
+
 template <typename F, typename... Args>
 TaskThread_<F, Args...>::TaskThread_(F fn,
                                      size_t minSleepTimeMs) : fn(fn), minSleepTimeMs(minSleepTimeMs)
 {
+    this->wakeupSemaphore = CreateSemaphoreW(nullptr, 0, 1, nullptr);
+    InitializeCriticalSection(&this->access);
 
-    wakeupSemaphore = CreateSemaphore(0, 0, 1, 0);
-    InitializeCriticalSection(&access);
-
-    thread = std::thread([this]
+    this->hThread = CreateThread(nullptr, 0, [](LPVOID thisPtr) -> DWORD
     {
-        Loop();
-    });
+        ((TaskThread_<F, Args...>*)thisPtr)->Loop();
+        return 0;
+    }, this, 0, nullptr);
 }
 
 template <typename F, typename... Args>
 TaskThread_<F, Args...>::~TaskThread_()
 {
-    EnterCriticalSection(&access);
-    active = false;
-    LeaveCriticalSection(&access);
-    ReleaseSemaphore(wakeupSemaphore, 1, 0);
+    EnterCriticalSection(&this->access);
+    this->active = false;
+    LeaveCriticalSection(&this->access);
+    ReleaseSemaphore(this->wakeupSemaphore, 1, nullptr);
 
-    thread.join();
+    WaitForSingleObject(this->hThread, INFINITE);
+    CloseHandle(this->hThread);
 
-    DeleteCriticalSection(&access);
-    CloseHandle(wakeupSemaphore);
+    DeleteCriticalSection(&this->access);
+    CloseHandle(this->wakeupSemaphore);
 }
 
 #endif // _TASKTHREAD_H

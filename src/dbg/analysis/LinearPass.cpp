@@ -1,8 +1,9 @@
-#include <thread>
-#include <ppl.h>
 #include "AnalysisPass.h"
 #include "LinearPass.h"
-#include <capstone_wrapper.h>
+#include <zydis_wrapper.h>
+
+#include <thread>
+#include <algorithm>
 
 LinearPass::LinearPass(duint VirtualStart, duint VirtualEnd, BBlockArray & MainBlocks)
     : AnalysisPass(VirtualStart, VirtualEnd, MainBlocks)
@@ -33,17 +34,17 @@ bool LinearPass::Analyse()
     // Initialize thread vector
     auto threadBlocks = new std::vector<BasicBlock>[IdealThreadCount()];
 
-    concurrency::parallel_for(duint(0), IdealThreadCount(), [&](duint i)
+    ParallelFor(IdealThreadCount(), [&](duint i)
     {
         duint threadWorkStart = m_VirtualStart + (workAmount * i);
-        duint threadWorkStop = min((threadWorkStart + workAmount), m_VirtualEnd);
+        duint threadWorkStop = std::min((threadWorkStart + workAmount), m_VirtualEnd);
 
         // Allow a 256-byte variance of scanning because of
         // integer rounding errors and instruction overlap
         if(threadWorkStart > m_VirtualStart)
         {
-            threadWorkStart = max((threadWorkStart - 256), m_VirtualStart);
-            threadWorkStop = min((threadWorkStop + 256), m_VirtualEnd);
+            threadWorkStart = std::max((threadWorkStart - 256), m_VirtualStart);
+            threadWorkStop = std::min((threadWorkStop + 256), m_VirtualEnd);
         }
 
         // Memory allocation optimization
@@ -95,16 +96,16 @@ void LinearPass::AnalyseOverlaps()
     // Initialize thread vectors
     auto threadInserts = new std::vector<BasicBlock>[IdealThreadCount()];
 
-    concurrency::parallel_for(duint(0), IdealThreadCount(), [&](duint i)
+    ParallelFor(IdealThreadCount(), [&](duint i)
     {
         duint threadWorkStart = (workAmount * i);
-        duint threadWorkStop = min((threadWorkStart + workAmount), workTotal);
+        duint threadWorkStop = std::min((threadWorkStart + workAmount), workTotal);
 
         // Again, allow an overlap of +/- 1 entry
         if(threadWorkStart > 0)
         {
-            threadWorkStart = max((threadWorkStart - 1), 0);
-            threadWorkStop = min((threadWorkStop + 1), workTotal);
+            threadWorkStart = std::max((threadWorkStart - 1), (duint)0);
+            threadWorkStop = std::min((threadWorkStop + 1), workTotal);
         }
 
         // Execute
@@ -142,7 +143,7 @@ void LinearPass::AnalyseOverlaps()
 
 void LinearPass::AnalysisWorker(duint Start, duint End, BBlockArray* Blocks)
 {
-    Capstone disasm;
+    Zydis disasm;
 
     duint blockBegin = Start;        // BBlock starting virtual address
     duint blockEnd = 0;              // BBlock ending virtual address
@@ -167,10 +168,10 @@ void LinearPass::AnalysisWorker(duint Start, duint End, BBlockArray* Blocks)
         insnCount++;
 
         // The basic block ends here if it is a branch
-        bool call = disasm.InGroup(CS_GRP_CALL);    // CALL
-        bool jmp = disasm.InGroup(CS_GRP_JUMP);     // JUMP
-        bool ret = disasm.InGroup(CS_GRP_RET);      // RETURN
-        bool padding = disasm.IsFilling();          // INSTRUCTION PADDING
+        bool call = disasm.IsCall();        // CALL
+        bool jmp = disasm.IsJump();         // JUMP
+        bool ret = disasm.IsRet();          // RETURN
+        bool padding = disasm.IsFilling();  // INSTRUCTION PADDING
 
         if(padding)
         {
@@ -211,31 +212,34 @@ void LinearPass::AnalysisWorker(duint Start, duint End, BBlockArray* Blocks)
                 if(!padding)
                 {
                     // Check if absolute jump, regardless of operand
-                    if(disasm.GetId() == X86_INS_JMP)
+                    if(disasm.GetId() == ZYDIS_MNEMONIC_JMP)
                         block->SetFlag(BASIC_BLOCK_FLAG_ABSJMP);
 
                     // Figure out the operand type(s)
-                    const auto & operand = disasm.x86().operands[0];
-
-                    if(operand.type == X86_OP_IMM)
+                    if(disasm.OpCount() > 0)
                     {
-                        // Branch target immediate
-                        block->Target = (duint)operand.imm;
-                    }
-                    else
-                    {
-                        // Indirects (no operand, register, or memory)
-                        block->SetFlag(BASIC_BLOCK_FLAG_INDIRECT);
+                        const auto & operand = disasm[0];
 
-                        if(operand.type == X86_OP_MEM &&
-                                operand.mem.base == X86_REG_RIP &&
-                                operand.mem.index == X86_REG_INVALID &&
-                                operand.mem.scale == 1)
+                        if(operand.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
                         {
-                            /*
-                            block->SetFlag(BASIC_BLOCK_FLAG_INDIRPTR);
-                            block->Target = (duint)operand.mem.disp;
-                            */
+                            // Branch target immediate
+                            block->Target = (duint)operand.imm.value.u;
+                        }
+                        else
+                        {
+                            // Indirects (no operand, register, or memory)
+                            block->SetFlag(BASIC_BLOCK_FLAG_INDIRECT);
+
+                            if(operand.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                                    operand.mem.base == ZYDIS_REGISTER_RIP &&
+                                    operand.mem.index == ZYDIS_REGISTER_NONE &&
+                                    operand.mem.scale == 1)
+                            {
+                                /*
+                                block->SetFlag(BASIC_BLOCK_FLAG_INDIRPTR);
+                                block->Target = (duint)operand.mem.disp;
+                                */
+                            }
                         }
                     }
                 }
@@ -254,7 +258,7 @@ void LinearPass::AnalysisOverlapWorker(duint Start, duint End, BBlockArray* Inse
     auto BlockOverlapsRemove = [](BasicBlock * A, BasicBlock * B) -> BasicBlock*
     {
         // Do the blocks overlap?
-        if(max(A->VirtualStart, B->VirtualStart) <= min((A->VirtualEnd - 1), (B->VirtualEnd - 1)))
+        if(std::max(A->VirtualStart, B->VirtualStart) <= std::min((A->VirtualEnd - 1), (B->VirtualEnd - 1)))
         {
             // Return the block that should be removed
             if(A->Size() > B->Size())

@@ -2,235 +2,225 @@
 #include "Configuration.h"
 #include "Bridge.h"
 #include "StringUtil.h"
+#include "LineEditDialog.h"
+#include "DisassemblyPopup.h"
 
 void ThreadView::contextMenuSlot(const QPoint & pos)
 {
     if(!DbgIsDebugging())
         return;
 
-    QMenu wMenu(this); //create context menu
-    wMenu.addAction(mSwitchThread);
-    wMenu.addAction(mSuspendThread);
-    wMenu.addAction(mResumeThread);
-    wMenu.addAction(mKillThread);
-    wMenu.addSeparator();
-    wMenu.addMenu(mSetPriority);
-    bool ok;
-    ULONGLONG entry = getCellContent(getInitialSelection(), 2).toULongLong(&ok, 16);
-    if(ok && DbgMemIsValidReadPtr(entry))
-    {
-        wMenu.addSeparator();
-        wMenu.addAction(mGoToThreadEntry);
-    }
-    wMenu.addSeparator();
-    QMenu wCopyMenu(tr("&Copy"), this);
-    setupCopyMenu(&wCopyMenu);
-    if(wCopyMenu.actions().length())
-    {
-        wMenu.addSeparator();
-        wMenu.addMenu(&wCopyMenu);
-    }
-
-
-    foreach(QAction * action, mSetPriority->actions())
-    {
-        action->setCheckable(true);
-        action->setChecked(false);
-    }
-
-    // TODO: remove locale-dependency here so that these strings can be translated.
-    QString priority = getCellContent(getInitialSelection(), 6);
-    if(priority == tr("Normal"))
-        mSetPriorityNormal->setChecked(true);
-    else if(priority == tr("AboveNormal"))
-        mSetPriorityAboveNormal->setChecked(true);
-    else if(priority == tr("TimeCritical"))
-        mSetPriorityTimeCritical ->setChecked(true);
-    else if(priority == tr("Idle"))
-        mSetPriorityIdle->setChecked(true);
-    else if(priority == tr("BelowNormal"))
-        mSetPriorityBelowNormal->setChecked(true);
-    else if(priority == tr("Highest"))
-        mSetPriorityHighest->setChecked(true);
-    else if(priority == tr("Lowest"))
-        mSetPriorityLowest->setChecked(true);
-
-    wMenu.exec(mapToGlobal(pos)); //execute context menu
+    QMenu menu(this); //create context menu
+    mMenuBuilder->build(&menu);
+    menu.exec(mapToGlobal(pos)); //execute context menu
 }
 
-void ThreadView::GoToThreadEntry()
+void ThreadView::gotoThreadEntrySlot()
 {
-    QString addr_text = getCellContent(getInitialSelection(), 2);
-    DbgCmdExecDirect(QString("disasm " + addr_text).toUtf8().constData());
-    emit showCpu();
-}
-
-void ThreadView::SwitchThread()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("switchthread " + threadId).toUtf8().constData());
-}
-
-void ThreadView::SuspendThread()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("suspendthread " + threadId).toUtf8().constData());
-}
-
-void ThreadView::ResumeThread()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("resumethread " + threadId).toUtf8().constData());
-}
-
-void ThreadView::KillThread()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("killthread " + threadId).toUtf8().constData());
-}
-
-void ThreadView::SetPriorityIdleSlot()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("setprioritythread " + threadId + ", Idle").toUtf8().constData());
-}
-
-void ThreadView::SetPriorityAboveNormalSlot()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("setprioritythread " + threadId + ", AboveNormal").toUtf8().constData());
-}
-
-void ThreadView::SetPriorityBelowNormalSlot()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("setprioritythread " + threadId + ", BelowNormal").toUtf8().constData());
-}
-
-void ThreadView::SetPriorityHighestSlot()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("setprioritythread " + threadId + ", Highest").toUtf8().constData());
-}
-
-void ThreadView::SetPriorityLowestSlot()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("setprioritythread " + threadId + ", Lowest").toUtf8().constData());
-}
-
-void ThreadView::SetPriorityNormalSlot()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("setprioritythread " + threadId + ", Normal").toUtf8().constData());
-}
-
-void ThreadView::SetPriorityTimeCriticalSlot()
-{
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("setprioritythread " + threadId + ", TimeCritical").toUtf8().constData());
+    QString addrText = getCellContent(getInitialSelection(), ColEntry);
+    DbgCmdExecDirect(QString("disasm " + addrText));
 }
 
 void ThreadView::setupContextMenu()
 {
-    //Switch thread menu
-    mSwitchThread = new QAction(tr("Switch Thread"), this);
-    connect(mSwitchThread, SIGNAL(triggered()), this, SLOT(SwitchThread()));
+    mMenuBuilder = new MenuBuilder(this);
 
-    //Suspend thread menu
-    mSuspendThread = new QAction(tr("Suspend Thread"), this);
-    connect(mSuspendThread, SIGNAL(triggered()), this, SLOT(SuspendThread()));
+    mMenuBuilder->addAction(makeCommandAction(new QAction(DIcon("thread-switch"), tr("Switch Thread"), this), "switchthread $"));
+    mMenuBuilder->addAction(makeCommandAction(new QAction(DIcon("thread-pause"), tr("Suspend Thread"), this), "suspendthread $"));
+    mMenuBuilder->addAction(makeCommandAction(new QAction(DIcon("thread-resume"), tr("Resume Thread"), this), "resumethread $"));
+    mMenuBuilder->addAction(makeCommandAction(new QAction(DIcon("thread-pause"), tr("Suspend All Threads"), this), "suspendallthreads"));
+    mMenuBuilder->addAction(makeCommandAction(new QAction(DIcon("thread-resume"), tr("Resume All Threads"), this), "resumeallthreads"));
+    mMenuBuilder->addAction(makeCommandAction(new QAction(DIcon("thread-kill"), tr("Kill Thread"), this), "killthread $"));
 
-    //Resume thread menu
-    mResumeThread = new QAction(tr("Resume Thread"), this);
-    connect(mResumeThread, SIGNAL(triggered()), this, SLOT(ResumeThread()));
+    mMenuBuilder->addSeparator();
 
-    //Kill thread menu
-    mKillThread = new QAction(tr("Kill Thread"), this);
-    connect(mKillThread, SIGNAL(triggered()), this, SLOT(KillThread()));
+    mMenuBuilder->addAction(makeAction(DIcon("thread-setname"), tr("Set Name"), SLOT(setNameSlot())));
 
     // Set priority
-    mSetPriority = new QMenu(tr("Set Priority"), this);
+    QAction* mSetPriorityIdle = makeCommandAction(new QAction(DIcon("thread-priority-idle"), tr("Idle"), this), "setprioritythread $, Idle");
+    QAction* mSetPriorityAboveNormal = makeCommandAction(new QAction(DIcon("thread-priority-above-normal"), tr("Above Normal"), this), "setprioritythread $, AboveNormal");
+    QAction* mSetPriorityBelowNormal = makeCommandAction(new QAction(DIcon("thread-priority-below-normal"), tr("Below Normal"), this), "setprioritythread $, BelowNormal");
+    QAction* mSetPriorityHighest = makeCommandAction(new QAction(DIcon("thread-priority-highest"), tr("Highest"), this), "setprioritythread $, Highest");
+    QAction* mSetPriorityLowest = makeCommandAction(new QAction(DIcon("thread-priority-lowest"), tr("Lowest"), this), "setprioritythread $, Lowest");
+    QAction* mSetPriorityNormal = makeCommandAction(new QAction(DIcon("thread-priority-normal"), tr("Normal"), this), "setprioritythread $, Normal");
+    QAction* mSetPriorityTimeCritical = makeCommandAction(new QAction(DIcon("thread-priority-timecritical"), tr("Time Critical"), this), "setprioritythread $, TimeCritical");
+    MenuBuilder* mSetPriority = new MenuBuilder(this, [this, mSetPriorityIdle, mSetPriorityAboveNormal, mSetPriorityBelowNormal,
+        mSetPriorityHighest, mSetPriorityLowest, mSetPriorityNormal, mSetPriorityTimeCritical](QMenu*)
+    {
+        QString priority = getCellContent(getInitialSelection(), 6);
+        QAction* selectedaction = nullptr;
+        if(priority == tr("Normal"))
+            selectedaction = mSetPriorityNormal;
+        else if(priority == tr("AboveNormal"))
+            selectedaction = mSetPriorityAboveNormal;
+        else if(priority == tr("TimeCritical"))
+            selectedaction = mSetPriorityTimeCritical;
+        else if(priority == tr("Idle"))
+            selectedaction = mSetPriorityIdle;
+        else if(priority == tr("BelowNormal"))
+            selectedaction = mSetPriorityBelowNormal;
+        else if(priority == tr("Highest"))
+            selectedaction = mSetPriorityHighest;
+        else if(priority == tr("Lowest"))
+            selectedaction = mSetPriorityLowest;
 
-    mSetPriorityIdle = new QAction(tr("Idle"), this);
-    connect(mSetPriorityIdle, SIGNAL(triggered()), this, SLOT(SetPriorityIdleSlot()));
-    mSetPriority->addAction(mSetPriorityIdle);
-
-    mSetPriorityAboveNormal = new QAction(tr("Above Normal"), this);
-    connect(mSetPriorityAboveNormal, SIGNAL(triggered()), this, SLOT(SetPriorityAboveNormalSlot()));
-    mSetPriority->addAction(mSetPriorityAboveNormal);
-
-    mSetPriorityBelowNormal = new QAction(tr("Below Normal"), this);
-    connect(mSetPriorityBelowNormal, SIGNAL(triggered()), this, SLOT(SetPriorityBelowNormalSlot()));
-    mSetPriority->addAction(mSetPriorityBelowNormal);
-
-    mSetPriorityHighest = new QAction(tr("Highest"), this);
-    connect(mSetPriorityHighest, SIGNAL(triggered()), this, SLOT(SetPriorityHighestSlot()));
-    mSetPriority->addAction(mSetPriorityHighest);
-
-    mSetPriorityLowest = new QAction(tr("Lowest"), this);
-    connect(mSetPriorityLowest, SIGNAL(triggered()), this, SLOT(SetPriorityLowestSlot()));
-    mSetPriority->addAction(mSetPriorityLowest);
-
-    mSetPriorityNormal = new QAction(tr("Normal"), this);
-    connect(mSetPriorityNormal, SIGNAL(triggered()), this, SLOT(SetPriorityNormalSlot()));
-    mSetPriority->addAction(mSetPriorityNormal);
-
-    mSetPriorityTimeCritical = new QAction(tr("Time Critical"), this);
-    connect(mSetPriorityTimeCritical, SIGNAL(triggered()), this, SLOT(SetPriorityTimeCriticalSlot()));
+        mSetPriorityAboveNormal->setCheckable(true);
+        mSetPriorityAboveNormal->setChecked(selectedaction == mSetPriorityAboveNormal); // true if mSetPriorityAboveNormal is selected
+        mSetPriorityBelowNormal->setCheckable(true);
+        mSetPriorityBelowNormal->setChecked(selectedaction == mSetPriorityBelowNormal); // true if mSetPriorityBelowNormal is selected
+        mSetPriorityHighest->setCheckable(true);
+        mSetPriorityHighest->setChecked(selectedaction == mSetPriorityHighest); // true if mSetPriorityHighest is selected
+        mSetPriorityIdle->setCheckable(true);
+        mSetPriorityIdle->setChecked(selectedaction == mSetPriorityIdle); // true if mSetPriorityIdle is selected
+        mSetPriorityLowest->setCheckable(true);
+        mSetPriorityLowest->setChecked(selectedaction == mSetPriorityLowest); // true if mSetPriorityLowest is selected
+        mSetPriorityNormal->setCheckable(true);
+        mSetPriorityNormal->setChecked(selectedaction == mSetPriorityNormal); // true if mSetPriorityNormal is selected
+        mSetPriorityTimeCritical->setCheckable(true);
+        mSetPriorityTimeCritical->setChecked(selectedaction == mSetPriorityTimeCritical); // true if mSetPriorityTimeCritical is selected
+        return true;
+    });
     mSetPriority->addAction(mSetPriorityTimeCritical);
+    mSetPriority->addAction(mSetPriorityHighest);
+    mSetPriority->addAction(mSetPriorityAboveNormal);
+    mSetPriority->addAction(mSetPriorityNormal);
+    mSetPriority->addAction(mSetPriorityBelowNormal);
+    mSetPriority->addAction(mSetPriorityLowest);
+    mSetPriority->addAction(mSetPriorityIdle);
+    mMenuBuilder->addMenu(makeMenu(DIcon("thread-setpriority_alt"), tr("Set Priority")), mSetPriority);
+    mMenuBuilder->addAction(makeAction(DIcon("thread-entry"), tr("Go to Thread Entry"), SLOT(gotoThreadEntrySlot())), [this](QMenu * menu)
+    {
+        bool ok;
+        ULONGLONG entry = getCellContent(getInitialSelection(), 2).toULongLong(&ok, 16);
+        if(ok && DbgMemIsValidReadPtr(entry))
+        {
+            menu->addSeparator();
+            return true;
+        }
+        else
+            return false;
+    });
 
-    // GoToThreadEntry
-    mGoToThreadEntry = new QAction(tr("Go to Thread Entry"), this);
-    connect(mGoToThreadEntry, SIGNAL(triggered()), this, SLOT(GoToThreadEntry()));
+    MenuBuilder* mCopyMenu = new MenuBuilder(this);
+    setupCopyMenu(mCopyMenu);
+    // Column count cannot be zero
+    mMenuBuilder->addSeparator();
+    mMenuBuilder->addMenu(makeMenu(DIcon("copy"), tr("&Copy")), mCopyMenu);
+    mMenuBuilder->loadFromConfig();
+}
 
+/**
+ * @brief ThreadView::makeCommandAction Make action to execute the command. $ will be replaced with thread id at runtime.
+ * @param action The action to bind
+ * @param command The command to execute when the action is triggered.
+ * @return action
+ */
+QAction* ThreadView::makeCommandAction(QAction* action, const QString & command)
+{
+    action->setData(QVariant(command));
+    connect(action, SIGNAL(triggered()), this, SLOT(execCommandSlot()));
+    return action;
+}
+
+/**
+ * @brief ThreadView::execCommandSlot execute command slot for menus. Only used by command that reference thread id.
+ */
+void ThreadView::execCommandSlot()
+{
+    QAction* action = qobject_cast<QAction*>(sender());
+    if(action)
+    {
+        QString command = action->data().toString();
+        if(command.contains('$'))
+        {
+            for(int i : getSelection())
+            {
+                QString specializedCommand = command;
+                specializedCommand.replace(QChar('$'), ToHexString(getCellUserdata(i, 1))); // $ -> Thread Id
+                DbgCmdExec(specializedCommand);
+            }
+        }
+        else
+            DbgCmdExec(command);
+    }
 }
 
 ThreadView::ThreadView(StdTable* parent) : StdTable(parent)
 {
+    enableMultiSelection(true);
     int charwidth = getCharWidth();
-    addColumnAt(8 + charwidth * sizeof(unsigned int) * 2, tr("Number"), false);
-    addColumnAt(8 + charwidth * sizeof(unsigned int) * 2, tr("ID"), false);
-    addColumnAt(8 + charwidth * sizeof(duint) * 2, tr("Entry"), false);
-    addColumnAt(8 + charwidth * sizeof(duint) * 2, tr("TEB"), false);
-#ifdef _WIN64
-    addColumnAt(8 + charwidth * sizeof(duint) * 2, tr("RIP"), false);
-#else
-    addColumnAt(8 + charwidth * sizeof(duint) * 2, tr("EIP"), false);
-#endif //_WIN64
-    addColumnAt(8 + charwidth * 14, tr("Suspend Count"), false);
-    addColumnAt(8 + charwidth * 12, tr("Priority"), false);
-    addColumnAt(8 + charwidth * 12, tr("Wait Reason"), false);
-    addColumnAt(8 + charwidth * 11, tr("Last Error"), false);
-    addColumnAt(0, tr("Name"), false);
+    addColumnAt(8 + charwidth * sizeof(unsigned int) * 2, tr("Number"), true, "", SortBy::AsInt);
+    addColumnAt(8 + charwidth * sizeof(unsigned int) * 2, tr("ID"), true, "", SortBy::AsInt);
+    addColumnAt(8 + charwidth * sizeof(duint) * 2, tr("Entry"), true, "", SortBy::AsHex);
+    addColumnAt(8 + charwidth * sizeof(duint) * 2, tr("TEB"), true, "", SortBy::AsHex);
+    addColumnAt(8 + charwidth * sizeof(duint) * 2, ArchValue(tr("EIP"), tr("RIP")), true, "", SortBy::AsHex);
+    addColumnAt(8 + charwidth * 14, tr("Suspend Count"), true, "", SortBy::AsInt);
+    addColumnAt(8 + charwidth * 12, tr("Priority"), true);
+    addColumnAt(8 + charwidth * 12, tr("Wait Reason"), true);
+    addColumnAt(8 + charwidth * 10, tr("Last Error"), true, "", SortBy::AsHex);
+    addColumnAt(8 + charwidth * 16, tr("User Time"), true);
+    addColumnAt(8 + charwidth * 16, tr("Kernel Time"), true);
+    addColumnAt(8 + charwidth * 16, tr("Creation Time"), true);
+    addColumnAt(8 + charwidth * 10, tr("CPU Cycles"), true, "", SortBy::AsHex);
+    addColumnAt(8, tr("Name"), true);
     loadColumnFromConfig("Thread");
 
     //setCopyMenuOnly(true);
-
-    connect(Bridge::getBridge(), SIGNAL(updateThreads()), this, SLOT(updateThreadList()));
+    connect(Bridge::getBridge(), SIGNAL(selectionThreadsSet(const SELECTIONDATA*)), this, SLOT(selectionThreadsSet(const SELECTIONDATA*)));
+    connect(Bridge::getBridge(), SIGNAL(selectionThreadsGet(SELECTIONDATA*)), this, SLOT(selectionThreadsGet(SELECTIONDATA*)));
+    connect(Bridge::getBridge(), SIGNAL(updateThreads()), this, SLOT(updateThreadListSlot()));
     connect(this, SIGNAL(doubleClickedSignal()), this, SLOT(doubleClickedSlot()));
     connect(this, SIGNAL(contextMenuSignal(QPoint)), this, SLOT(contextMenuSlot(QPoint)));
 
     setupContextMenu();
+
+    new DisassemblyPopup(this, Bridge::getArchitecture());
 }
 
-void ThreadView::updateThreadList()
+void ThreadView::selectionThreadsSet(const SELECTIONDATA* selection)
+{
+    auto selectedThreadId = selection->start;
+    auto rowCount = getRowCount();
+    for(duint row = 0; row < rowCount; row++)
+    {
+        auto threadId = getCellUserdata(row, ColThreadId);
+        if(threadId == selectedThreadId)
+        {
+            setSingleSelection(row);
+            Bridge::getBridge()->setResult(BridgeResult::SelectionSet, 1);
+            return;
+        }
+    }
+
+    Bridge::getBridge()->setResult(BridgeResult::SelectionSet, 0);
+}
+
+void ThreadView::selectionThreadsGet(SELECTIONDATA* selection)
+{
+    auto threadId = getCellUserdata(getInitialSelection(), ColThreadId);
+    selection->start = selection->end = threadId;
+    Bridge::getBridge()->setResult(BridgeResult::SelectionGet, 1);
+}
+
+void ThreadView::updateThreadListSlot()
 {
     THREADLIST threadList;
     memset(&threadList, 0, sizeof(THREADLIST));
     DbgGetThreadList(&threadList);
     setRowCount(threadList.count);
+    auto tidFormat = "%d";
     for(int i = 0; i < threadList.count; i++)
     {
         if(!threadList.list[i].BasicInfo.ThreadNumber)
-            setCellContent(i, 0, "Main");
+            setCellContent(i, ColNumber, tr("Main"));
         else
-            setCellContent(i, 0, ToDecString(threadList.list[i].BasicInfo.ThreadNumber));
-        setCellContent(i, 1, ToHexString(threadList.list[i].BasicInfo.ThreadId));
-        setCellContent(i, 2, ToPtrString(threadList.list[i].BasicInfo.ThreadStartAddress));
-        setCellContent(i, 3, ToPtrString(threadList.list[i].BasicInfo.ThreadLocalBase));
-        setCellContent(i, 4, ToPtrString(threadList.list[i].ThreadCip));
-        setCellContent(i, 5, ToDecString(threadList.list[i].SuspendCount));
+            setCellContent(i, ColNumber, ToDecString(threadList.list[i].BasicInfo.ThreadNumber));
+        setCellContent(i, ColThreadId, QString().sprintf(tidFormat, threadList.list[i].BasicInfo.ThreadId));
+        setCellUserdata(i, ColThreadId, threadList.list[i].BasicInfo.ThreadId);
+        setCellContent(i, ColEntry, ToPtrString(threadList.list[i].BasicInfo.ThreadStartAddress));
+        setCellContent(i, ColTeb, ToPtrString(threadList.list[i].BasicInfo.ThreadLocalBase));
+        setCellContent(i, ColCip, ToPtrString(threadList.list[i].ThreadCip));
+        setCellContent(i, ColSuspendCount, ToDecString(threadList.list[i].SuspendCount));
         QString priorityString;
         switch(threadList.list[i].Priority)
         {
@@ -259,7 +249,7 @@ void ThreadView::updateThreadList()
             priorityString = tr("Unknown");
             break;
         }
-        setCellContent(i, 6, priorityString);
+        setCellContent(i, ColPriority, priorityString);
         QString waitReasonString;
         switch(threadList.list[i].WaitReason)
         {
@@ -378,30 +368,34 @@ void ThreadView::updateThreadList()
             waitReasonString = "Unknown";
             break;
         }
-        setCellContent(i, 7, waitReasonString);
-        setCellContent(i, 8, QString("%1").arg(threadList.list[i].LastError, sizeof(unsigned int) * 2, 16, QChar('0')).toUpper());
-        setCellContent(i, 9, threadList.list[i].BasicInfo.threadName);
+        setCellContent(i, ColWaitReason, waitReasonString);
+        setCellContent(i, ColLastError, QString("%1").arg(threadList.list[i].LastError, sizeof(unsigned int) * 2, 16, QChar('0')).toUpper());
+        setCellContent(i, ColUserTime, FILETIMEToTime(threadList.list[i].UserTime));
+        setCellContent(i, ColKernelTime, FILETIMEToTime(threadList.list[i].KernelTime));
+        setCellContent(i, ColCreationTime, FILETIMEToDate(threadList.list[i].CreationTime));
+        setCellContent(i, ColCpuCycles, ToLongLongHexString(threadList.list[i].Cycles));
+        setCellContent(i, ColThreadName, threadList.list[i].BasicInfo.threadName);
     }
-    mCurrentThreadId = "NONE";
+    mCurrentThreadId = -1;
     if(threadList.count)
     {
         int currentThread = threadList.CurrentThread;
         if(currentThread >= 0 && currentThread < threadList.count)
-            mCurrentThreadId = ToHexString(threadList.list[currentThread].BasicInfo.ThreadId);
+            mCurrentThreadId = threadList.list[currentThread].BasicInfo.ThreadId;
         BridgeFree(threadList.list);
     }
     reloadData();
 }
 
-QString ThreadView::paintContent(QPainter* painter, dsint rowBase, int rowOffset, int col, int x, int y, int w, int h)
+QString ThreadView::paintContent(QPainter* painter, duint row, duint col, int x, int y, int w, int h)
 {
-    QString ret = StdTable::paintContent(painter, rowBase, rowOffset, col, x, y, w, h);
-    QString threadId = getCellContent(rowBase + rowOffset, 1);
+    QString ret = StdTable::paintContent(painter, row, col, x, y, w, h);
+    duint threadId = getCellUserdata(row, ColThreadId);
     if(threadId == mCurrentThreadId && !col)
     {
         painter->fillRect(QRect(x, y, w, h), QBrush(ConfigColor("ThreadCurrentBackgroundColor")));
         painter->setPen(QPen(ConfigColor("ThreadCurrentColor"))); //white text
-        painter->drawText(QRect(x + 4, y , w - 4 , h), Qt::AlignVCenter | Qt::AlignLeft, ret);
+        painter->drawText(QRect(x + 4, y, w - 4, h), Qt::AlignVCenter | Qt::AlignLeft, ret);
         ret = "";
     }
     return ret;
@@ -409,7 +403,19 @@ QString ThreadView::paintContent(QPainter* painter, dsint rowBase, int rowOffset
 
 void ThreadView::doubleClickedSlot()
 {
-    QString threadId = getCellContent(getInitialSelection(), 1);
-    DbgCmdExecDirect(QString("switchthread " + threadId).toUtf8().constData());
-    emit showCpu();
+    duint threadId = getCellUserdata(getInitialSelection(), ColThreadId);
+    DbgCmdExecDirect("switchthread " + ToHexString(threadId));
+
+    QString addrText = getCellContent(getInitialSelection(), ColCip);
+    DbgCmdExec("disasm " + addrText);
+}
+
+void ThreadView::setNameSlot()
+{
+    duint threadId = getCellUserdata(getInitialSelection(), ColThreadId);
+    QString threadName = getCellContent(getInitialSelection(), ColThreadName);
+    if(!SimpleInputBox(this, tr("Thread name - %1").arg(threadId), threadName, threadName, QString()))
+        return;
+
+    DbgCmdExec(QString("setthreadname %1, \"%2\"").arg(ToHexString(threadId)).arg(DbgCmdEscape(threadName)));
 }

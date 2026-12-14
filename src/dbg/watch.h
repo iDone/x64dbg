@@ -1,8 +1,9 @@
+#pragma once
+
 #include "_global.h"
-#include "command.h"
+#include "jansson/jansson_x64dbg.h"
 #include "expressionparser.h"
-#include "jansson\jansson.h"
-#include "..\bridge\bridgemain.h"
+#include <map>
 
 class WatchExpr
 {
@@ -47,33 +48,33 @@ public:
     inline const String & getExpr()
     {
         return expr.GetExpression();
-    }
+    };
     inline const bool HaveCurrentValue()
     {
         return haveCurrValue;
+    };
+    inline void setType(WATCHVARTYPE type)
+    {
+        varType = type;
     };
 };
 
 extern std::map<unsigned int, WatchExpr*> watchexpr;
 
-void WatchClear();
+void GuiUpdateWatchViewAsync();
+void WatchClear(bool Terminating);
 unsigned int WatchAddExpr(const char* expr, WATCHVARTYPE type);
 bool WatchModifyExpr(unsigned int id, const char* expr, WATCHVARTYPE type);
 void WatchModifyName(unsigned int id, const char* newName);
 void WatchDelete(unsigned int id);
-void WatchSetWatchdogMode(unsigned int id, bool isEnabled);
+void WatchSetWatchdogMode(unsigned int id, WATCHDOGMODE mode);
 bool WatchIsWatchdogTriggered(unsigned int id);
 WATCHDOGMODE WatchGetWatchdogMode(unsigned int id);
+WATCHDOGMODE WatchGetWatchdogEnabled(unsigned int id);
 duint WatchGetUnsignedValue(unsigned int id);
 WATCHVARTYPE WatchGetType(unsigned int id);
+void WatchSetType(unsigned int id, WATCHVARTYPE type);
 std::vector<WATCHINFO> WatchGetList();
 
 void WatchCacheSave(JSON root); // Save watch data to database
 void WatchCacheLoad(JSON root); // Load watch data from database
-
-CMDRESULT cbWatchdog(int argc, char* argv[]);
-CMDRESULT cbAddWatch(int argc, char* argv[]);
-CMDRESULT cbDelWatch(int argc, char* argv[]);
-CMDRESULT cbSetWatchName(int argc, char* argv[]);
-CMDRESULT cbSetWatchExpression(int argc, char* argv[]);
-CMDRESULT cbSetWatchdog(int argc, char* argv[]);

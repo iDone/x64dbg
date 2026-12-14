@@ -2,7 +2,7 @@
 
 GUIGUIINIT _gui_guiinit;
 GUISENDMESSAGE _gui_sendmessage;
-GUISENDMESSAGEASYNC _gui_sendmessageasync;
+GUITRANSLATETEXT _gui_translate_text;
 
 DBGDBGINIT _dbg_dbginit;
 DBGMEMFINDBASEADDR _dbg_memfindbaseaddr;
@@ -19,7 +19,8 @@ DBGADDRINFOSET _dbg_addrinfoset;
 DBGENCODETYPESET _dbg_encodetypeset;
 DBGBPGETTYPEAT _dbg_bpgettypeat;
 DBGGETREGDUMP _dbg_getregdump;
-DBGVALTOSTRING _dbg_valtostring;
+DBGVALSETBUFFER _dbg_valsetbuffer;
+DBGVALSETSCALAR _dbg_valsetscalar;
 DBGMEMISVALIDREADPTR _dbg_memisvalidreadptr;
 DBGGETBPLIST _dbg_getbplist;
 DBGDBGCMDEXECDIRECT _dbg_dbgcmddirectexec;

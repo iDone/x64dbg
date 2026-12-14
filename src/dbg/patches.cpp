@@ -9,8 +9,10 @@
 #include "debugger.h"
 #include "threading.h"
 #include "module.h"
+#include "filemap.h"
 
-std::unordered_map<duint, PATCHINFO> patches;
+static std::unordered_map<duint, PATCHINFO> patches;
+static std::unordered_map<DWORD, size_t> lastEnumSize;
 
 bool PatchSet(duint Address, unsigned char OldByte, unsigned char NewByte)
 {
@@ -55,7 +57,7 @@ bool PatchSet(duint Address, unsigned char OldByte, unsigned char NewByte)
     else
     {
         // The entry was never found, insert it
-        patches.insert(std::make_pair(key, newPatch));
+        patches.emplace(key, newPatch);
     }
 
     return true;
@@ -150,8 +152,8 @@ void PatchDelRange(duint Start, duint End, bool Restore)
 
 bool PatchEnum(PATCHINFO* List, size_t* Size)
 {
-    if(!DbgIsDebugging())
-        return false;
+    /*if(!DbgIsDebugging())
+        return false;*/
     ASSERT_FALSE(!List && !Size);
     SHARED_ACQUIRE(LockPatches);
 
@@ -159,17 +161,26 @@ bool PatchEnum(PATCHINFO* List, size_t* Size)
     if(Size)
     {
         *Size = patches.size() * sizeof(PATCHINFO);
+        lastEnumSize[GetCurrentThreadId()] = patches.size();
 
         if(!List)
             return true;
     }
 
     // Copy each vector entry to a C-style array
-    for(auto & itr : patches)
+    auto limit = patches.size();
     {
-        *List = itr.second;
-        List->addr += ModBaseFromName(itr.second.mod);;
-        List++;
+        auto lastSizeItr = lastEnumSize.find(GetCurrentThreadId());
+        if(lastSizeItr != lastEnumSize.end())
+        {
+            limit = lastSizeItr->second;
+            lastEnumSize.erase(lastSizeItr);
+        }
+    }
+    for(auto itr = patches.cbegin(); itr != patches.cend() && limit != 0; ++itr, --limit, ++List)
+    {
+        *List = itr->second;
+        List->addr += ModBaseFromName(itr->second.mod);
     }
 
     return true;
@@ -185,7 +196,7 @@ int PatchFile(const PATCHINFO* List, int Count, const char* FileName, char* Erro
     {
         // Notify the user of the error
         if(Error)
-            strcpy_s(Error, MAX_ERROR_SIZE, "No patches to apply");
+            strcpy_s(Error, MAX_ERROR_SIZE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "No patches to apply")));
 
         return -1;
     }
@@ -200,7 +211,7 @@ int PatchFile(const PATCHINFO* List, int Count, const char* FileName, char* Erro
         if(_stricmp(List[i].mod, moduleName))
         {
             if(Error)
-                sprintf_s(Error, MAX_ERROR_SIZE, "Not all patches are in module %s", moduleName);
+                sprintf_s(Error, MAX_ERROR_SIZE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Not all patches are in module %s")), moduleName);
 
             return -1;
         }
@@ -212,7 +223,7 @@ int PatchFile(const PATCHINFO* List, int Count, const char* FileName, char* Erro
     if(!moduleBase)
     {
         if(Error)
-            sprintf_s(Error, MAX_ERROR_SIZE, "Failed to get base of module %s", moduleName);
+            sprintf_s(Error, MAX_ERROR_SIZE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Failed to get base of module %s")), moduleName);
 
         return -1;
     }
@@ -222,7 +233,7 @@ int PatchFile(const PATCHINFO* List, int Count, const char* FileName, char* Erro
     if(!ModPathFromAddr(moduleBase, modPath, MAX_PATH))
     {
         if(Error)
-            sprintf_s(Error, MAX_ERROR_SIZE, "Failed to get module path of module %s", moduleName);
+            sprintf_s(Error, MAX_ERROR_SIZE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Failed to get module path of module %s")), moduleName);
 
         return -1;
     }
@@ -234,7 +245,7 @@ int PatchFile(const PATCHINFO* List, int Count, const char* FileName, char* Erro
     if(!CopyFileW(srcPath.c_str(), dstPath.c_str(), false))
     {
         if(Error)
-            strcpy_s(Error, MAX_ERROR_SIZE, "Failed to make a copy of the original file (patch target is in use?)");
+            strcpy_s(Error, MAX_ERROR_SIZE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Failed to make a copy of the original file (patch target is in use?)")));
 
         return -1;
     }
@@ -245,7 +256,7 @@ int PatchFile(const PATCHINFO* List, int Count, const char* FileName, char* Erro
     if(fileAttrs == INVALID_FILE_ATTRIBUTES)
     {
         if(Error)
-            strcpy_s(Error, MAX_ERROR_SIZE, "Unable to obtain attributes for copied file");
+            strcpy_s(Error, MAX_ERROR_SIZE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Unable to obtain attributes for copied file")));
 
         return -1;
     }
@@ -254,13 +265,23 @@ int PatchFile(const PATCHINFO* List, int Count, const char* FileName, char* Erro
 
     // Try loading (will fail if SetFileAttributesW fails)
     HANDLE fileHandle;
-    DWORD loadedSize;
+    uint64_t loadedSize;
     HANDLE fileMap;
     ULONG_PTR fileMapVa;
-    if(!StaticFileLoadW(dstPath.c_str(), UE_ACCESS_ALL, false, &fileHandle, &loadedSize, &fileMap, &fileMapVa))
+    if(!MapFileW(dstPath.c_str(), FileMapAccess::All, fileHandle, loadedSize, fileMap, fileMapVa))
     {
         if(Error)
-            strcpy_s(Error, MAX_ERROR_SIZE, "StaticFileLoad failed");
+            strcpy_s(Error, MAX_ERROR_SIZE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Failed to map copied file")));
+
+        return -1;
+    }
+
+    PIMAGE_NT_HEADERS ntHeaders = nullptr;
+    if(ModImageNtHeaders(fileMapVa, loadedSize, &ntHeaders) < 0)
+    {
+        UnmapFileView(fileHandle, loadedSize, fileMap, fileMapVa);
+        if(Error)
+            strcpy_s(Error, MAX_ERROR_SIZE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Copied file is not a valid PE image")));
 
         return -1;
     }
@@ -271,7 +292,11 @@ int PatchFile(const PATCHINFO* List, int Count, const char* FileName, char* Erro
     for(int i = 0; i < Count; i++)
     {
         // Convert the virtual address to an offset within disk file data
-        unsigned char* ptr = (unsigned char*)ConvertVAtoFileOffsetEx(fileMapVa, loadedSize, moduleBase, List[i].addr, false, true);
+        if(List[i].addr < moduleBase)
+            continue;
+
+        const auto patchRva = List[i].addr - moduleBase;
+        unsigned char* ptr = (unsigned char*)ModRvaToOffset(fileMapVa, ntHeaders, loadedSize, patchRva);
 
         // Skip patches that do not have a raw address
         if(!ptr)
@@ -282,10 +307,10 @@ int PatchFile(const PATCHINFO* List, int Count, const char* FileName, char* Erro
     }
 
     // Unload the file from memory and commit changes to disk
-    if(!StaticFileUnloadW(dstPath.c_str(), true, fileHandle, loadedSize, fileMap, fileMapVa))
+    if(!UnmapFileView(fileHandle, loadedSize, fileMap, fileMapVa, true, true))
     {
         if(Error)
-            strcpy_s(Error, MAX_ERROR_SIZE, "StaticFileUnload failed");
+            strcpy_s(Error, MAX_ERROR_SIZE, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Failed to flush or unmap copied file")));
 
         return -1;
     }

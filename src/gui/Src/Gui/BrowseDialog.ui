@@ -28,6 +28,9 @@
        <property name="text">
         <string>Path:</string>
        </property>
+       <property name="buddy">
+        <cstring>lineEdit</cstring>
+       </property>
       </widget>
      </item>
      <item>
@@ -61,6 +64,9 @@
       <widget class="QPushButton" name="ok">
        <property name="text">
         <string>&amp;OK</string>
+       </property>
+       <property name="default">
+        <bool>true</bool>
        </property>
       </widget>
      </item>

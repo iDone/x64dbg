@@ -2,26 +2,21 @@
 #define _COMMAND_H
 
 #include "_global.h"
+#include "console.h"
+
+bool IsArgumentsLessThan(int argc, int minimumCount);
 
 //typedefs
 
 struct COMMAND;
 
-enum CMDRESULT
-{
-    STATUS_ERROR = false,
-    STATUS_CONTINUE = true,
-    STATUS_EXIT = 2,
-    STATUS_PAUSE = 3
-};
-
-typedef CMDRESULT(*CBCOMMAND)(int, char**);
+typedef bool(*CBCOMMAND)(int, char**);
 typedef bool (*CBCOMMANDPROVIDER)(char*, int);
 typedef COMMAND* (*CBCOMMANDFINDER)(char*);
 
 struct COMMAND
 {
-    char* name;
+    std::vector<String>* names;
     CBCOMMAND cbCommand;
     bool debugonly;
     COMMAND* next;
@@ -35,7 +30,8 @@ bool cmdnew(const char* name, CBCOMMAND cbCommand, bool debugonly);
 COMMAND* cmdget(const char* cmd);
 CBCOMMAND cmdset(const char* name, CBCOMMAND cbCommand, bool debugonly);
 bool cmddel(const char* name);
-CMDRESULT cmdloop(CBCOMMAND cbUnknownCommand, CBCOMMANDPROVIDER cbCommandProvider, CBCOMMANDFINDER cbCommandFinder, bool error_is_fatal);
-CMDRESULT cmddirectexec(const char* cmd, ...);
+void cmdsplit(const char* cmd, StringList & commands);
+void cmdloop();
+bool cmddirectexec(const char* cmd);
 
 #endif // _COMMAND_H

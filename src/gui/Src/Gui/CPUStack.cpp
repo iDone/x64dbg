@@ -3,40 +3,43 @@
 #include <QClipboard>
 #include "Configuration.h"
 #include "Bridge.h"
+#include "CommonActions.h"
 #include "HexEditDialog.h"
 #include "WordEditDialog.h"
 #include "CPUMultiDump.h"
+#include "GotoDialog.h"
 
-CPUStack::CPUStack(CPUMultiDump* multiDump, QWidget* parent) : HexDump(parent)
+CPUStack::CPUStack(CPUMultiDump* multiDump, QWidget* parent)
+    : HexDump(multiDump->getArchitecture(), parent)
 {
+    setWindowTitle("Stack");
     setShowHeader(false);
     int charwidth = getCharWidth();
-    ColumnDescriptor_t wColDesc;
-    DataDescriptor_t dDesc;
-    bStackFrozen = false;
+    ColumnDescriptor colDesc;
+    DataDescriptor dDesc;
     mMultiDump = multiDump;
 
     mForceColumn = 1;
 
-    wColDesc.isData = true; //void*
-    wColDesc.itemCount = 1;
-    wColDesc.separator = 0;
+    colDesc.isData = true; //void*
+    colDesc.itemCount = 1;
+    colDesc.separator = 0;
 #ifdef _WIN64
-    wColDesc.data.itemSize = Qword;
-    wColDesc.data.qwordMode = HexQword;
+    colDesc.data.itemSize = Qword;
+    colDesc.data.qwordMode = HexQword;
 #else
-    wColDesc.data.itemSize = Dword;
-    wColDesc.data.dwordMode = HexDword;
+    colDesc.data.itemSize = Dword;
+    colDesc.data.dwordMode = HexDword;
 #endif
-    appendDescriptor(8 + charwidth * 2 * sizeof(duint), "void*", false, wColDesc);
+    appendDescriptor(10 + charwidth * 2 * sizeof(duint), "void*", false, colDesc);
 
-    wColDesc.isData = false; //comments
-    wColDesc.itemCount = 0;
-    wColDesc.separator = 0;
+    colDesc.isData = false; //comments
+    colDesc.itemCount = 0;
+    colDesc.separator = 0;
     dDesc.itemSize = Byte;
     dDesc.byteMode = AsciiByte;
-    wColDesc.data = dDesc;
-    appendDescriptor(2000, tr("Comments"), false, wColDesc);
+    colDesc.data = dDesc;
+    appendDescriptor(2000, tr("Comments"), false, colDesc);
 
     setupContextMenu();
 
@@ -48,6 +51,9 @@ CPUStack::CPUStack(CPUMultiDump* multiDump, QWidget* parent) : HexDump(parent)
     connect(Bridge::getBridge(), SIGNAL(selectionStackSet(const SELECTIONDATA*)), this, SLOT(selectionSet(const SELECTIONDATA*)));
     connect(Bridge::getBridge(), SIGNAL(dbgStateChanged(DBGSTATE)), this, SLOT(dbgStateChangedSlot(DBGSTATE)));
     connect(Bridge::getBridge(), SIGNAL(focusStack()), this, SLOT(setFocus()));
+    connect(Bridge::getBridge(), SIGNAL(updateDump()), this, SLOT(updateSlot()));
+
+    connect(this, SIGNAL(selectionUpdated()), this, SLOT(selectionUpdatedSlot()));
 
     Initialize();
 }
@@ -56,278 +62,285 @@ void CPUStack::updateColors()
 {
     HexDump::updateColors();
 
-    backgroundColor = ConfigColor("StackBackgroundColor");
-    textColor = ConfigColor("StackTextColor");
-    selectionColor = ConfigColor("StackSelectionColor");
+    mBackgroundColor = ConfigColor("StackBackgroundColor");
+    mTextColor = ConfigColor("StackTextColor");
+    mSelectionColor = ConfigColor("StackSelectionColor");
+    mStackReturnToColor = ConfigColor("StackReturnToColor");
+    mStackSEHChainColor = ConfigColor("StackSEHChainColor");
+    mUserStackFrameColor = ConfigColor("StackFrameColor");
+    mSystemStackFrameColor = ConfigColor("StackFrameSystemColor");
 }
 
 void CPUStack::updateFonts()
 {
     setFont(ConfigFont("Stack"));
+    invalidateCachedFont();
 }
 
 void CPUStack::setupContextMenu()
 {
-    //Binary menu
-    mBinaryMenu = new QMenu(tr("B&inary"), this);
-    mBinaryMenu->setIcon(DIcon("binary.png"));
+    mMenuBuilder = new MenuBuilder(this, [](QMenu*)
+    {
+        return DbgIsDebugging();
+    });
+    mCommonActions = new CommonActions(this, getActionHelperFuncs(), [this]()
+    {
+        return rvaToVa(getSelectionStart());
+    });
 
-    //Binary->Edit
-    mBinaryEditAction = new QAction(tr("&Edit"), this);
-    mBinaryEditAction->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mBinaryEditAction);
-    connect(mBinaryEditAction, SIGNAL(triggered()), this, SLOT(binaryEditSlot()));
-    mBinaryMenu->addAction(mBinaryEditAction);
-
-    //Binary->Fill
-    mBinaryFillAction = new QAction(tr("&Fill..."), this);
-    mBinaryFillAction->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mBinaryFillAction);
-    connect(mBinaryFillAction, SIGNAL(triggered()), this, SLOT(binaryFillSlot()));
-    mBinaryMenu->addAction(mBinaryFillAction);
-
-    //Binary->Separator
-    mBinaryMenu->addSeparator();
-
-    //Binary->Copy
-    mBinaryCopyAction = new QAction(tr("&Copy"), this);
-    mBinaryCopyAction->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mBinaryCopyAction);
-    connect(mBinaryCopyAction, SIGNAL(triggered()), this, SLOT(binaryCopySlot()));
-    mBinaryMenu->addAction(mBinaryCopyAction);
-
-    //Binary->Paste
-    mBinaryPasteAction = new QAction(tr("&Paste"), this);
-    mBinaryPasteAction->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mBinaryPasteAction);
-    connect(mBinaryPasteAction, SIGNAL(triggered()), this, SLOT(binaryPasteSlot()));
-    mBinaryMenu->addAction(mBinaryPasteAction);
-
-    //Binary->Paste (Ignore Size)
-    mBinaryPasteIgnoreSizeAction = new QAction(tr("Paste (&Ignore Size)"), this);
-    mBinaryPasteIgnoreSizeAction->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mBinaryPasteIgnoreSizeAction);
-    connect(mBinaryPasteIgnoreSizeAction, SIGNAL(triggered()), this, SLOT(binaryPasteIgnoreSizeSlot()));
-    mBinaryMenu->addAction(mBinaryPasteIgnoreSizeAction);
-
-    //Breakpoint menu
-    mBreakpointMenu = new QMenu(tr("Brea&kpoint"), this);
-    mBreakpointMenu->setIcon(DIcon("breakpoint.png"));
-
-    //Breakpoint (hardware access) menu
-    mBreakpointHardwareAccessMenu = new QMenu(tr("Hardware, Access"), this);
-    mBreakpointHardwareAccess1 = new QAction(tr("&Byte"), this);
-    connect(mBreakpointHardwareAccess1, SIGNAL(triggered()), this, SLOT(hardwareAccess1Slot()));
-    mBreakpointHardwareAccessMenu->addAction(mBreakpointHardwareAccess1);
-
-    mBreakpointHardwareAccess2 = new QAction(tr("&Word"), this);
-    connect(mBreakpointHardwareAccess2, SIGNAL(triggered()), this, SLOT(hardwareAccess2Slot()));
-    mBreakpointHardwareAccessMenu->addAction(mBreakpointHardwareAccess2);
-
-    mBreakpointHardwareAccess4 = new QAction(tr("&Dword"), this);
-    connect(mBreakpointHardwareAccess4, SIGNAL(triggered()), this, SLOT(hardwareAccess4Slot()));
-    mBreakpointHardwareAccessMenu->addAction(mBreakpointHardwareAccess4);
-
-#ifdef _WIN64
-    mBreakpointHardwareAccess8 = new QAction(tr("&Qword"), this);
-    connect(mBreakpointHardwareAccess8, SIGNAL(triggered()), this, SLOT(hardwareAccess8Slot()));
-    mBreakpointHardwareAccessMenu->addAction(mBreakpointHardwareAccess8);
-#endif //_WIN64
-    mBreakpointMenu->addMenu(mBreakpointHardwareAccessMenu);
-
-    //Breakpoint (hardware write) menu
-    mBreakpointHardwareWriteMenu = new QMenu(tr("Hardware, Write"), this);
-    mBreakpointHardwareWrite1 = new QAction(tr("&Byte"), this);
-    connect(mBreakpointHardwareWrite1, SIGNAL(triggered()), this, SLOT(hardwareWrite1Slot()));
-    mBreakpointHardwareWriteMenu->addAction(mBreakpointHardwareWrite1);
-
-    mBreakpointHardwareWrite2 = new QAction(tr("&Word"), this);
-    connect(mBreakpointHardwareWrite2, SIGNAL(triggered()), this, SLOT(hardwareWrite2Slot()));
-    mBreakpointHardwareWriteMenu->addAction(mBreakpointHardwareWrite2);
-
-    mBreakpointHardwareWrite4 = new QAction(tr("&Dword"), this);
-    connect(mBreakpointHardwareWrite4, SIGNAL(triggered()), this, SLOT(hardwareWrite4Slot()));
-    mBreakpointHardwareWriteMenu->addAction(mBreakpointHardwareWrite4);
-
-#ifdef _WIN64
-    mBreakpointHardwareWrite8 = new QAction(tr("&Qword"), this);
-    connect(mBreakpointHardwareWrite8, SIGNAL(triggered()), this, SLOT(hardwareWrite8Slot()));
-    mBreakpointHardwareWriteMenu->addAction(mBreakpointHardwareWrite8);
-#endif //_WIN64
-    mBreakpointMenu->addMenu(mBreakpointHardwareWriteMenu);
-    mBreakpointHardwareRemove = new QAction(tr("Remove &Hardware"), this);
-    connect(mBreakpointHardwareRemove, SIGNAL(triggered()), this, SLOT(hardwareRemoveSlot()));
-    mBreakpointMenu->addAction(mBreakpointHardwareRemove);
-    mBreakpointMenu->addSeparator();
-
-    //Breakpoint memory menu
-    mBreakpointMemoryAccessMenu = new QMenu(tr("Memory, Access"), this);
-    mBreakpointMemoryWriteMenu = new QMenu(tr("Memory, Write"), this);
-
-    mBreakpointMemoryAccessSingleshoot = new QAction(tr("&Singleshoot"), this);
-    connect(mBreakpointMemoryAccessSingleshoot, SIGNAL(triggered()), this, SLOT(memoryAccessSingleshootSlot()));
-    mBreakpointMemoryAccessMenu->addAction(mBreakpointMemoryAccessSingleshoot);
-
-    mBreakpointMemoryAccessRestore = new QAction(tr("&Restore on hit"), this);
-    connect(mBreakpointMemoryAccessRestore, SIGNAL(triggered()), this, SLOT(memoryAccessRestoreSlot()));
-    mBreakpointMemoryAccessMenu->addAction(mBreakpointMemoryAccessRestore);
-
-    mBreakpointMemoryWriteSingleShoot = new QAction(tr("&Singleshoot"), this);
-    connect(mBreakpointMemoryWriteSingleShoot, SIGNAL(triggered()), this, SLOT(memoryWriteSingleshootSlot()));
-    mBreakpointMemoryWriteMenu->addAction(mBreakpointMemoryWriteSingleShoot);
-
-    mBreakpointMemoryWriteRestore = new QAction(tr("&Restore on hit"), this);
-    connect(mBreakpointMemoryWriteRestore, SIGNAL(triggered()), this, SLOT(memoryWriteRestoreSlot()));
-    mBreakpointMemoryWriteMenu->addAction(mBreakpointMemoryWriteRestore);
-    mBreakpointMenu->addMenu(mBreakpointMemoryAccessMenu);
-    mBreakpointMemoryRemove = new QAction(tr("Remove &Memory"), this);
-    connect(mBreakpointMemoryRemove, SIGNAL(triggered()), this, SLOT(memoryRemoveSlot()));
-    mBreakpointMenu->addAction(mBreakpointMemoryRemove);
-    mBreakpointMenu->addMenu(mBreakpointMemoryWriteMenu);
-
-    // Restore Selection
-    mUndoSelection = new QAction(DIcon("eraser.png"), tr("&Restore selection"), this);
-    mUndoSelection->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mUndoSelection);
-    connect(mUndoSelection, SIGNAL(triggered()), this, SLOT(undoSelectionSlot()));
+    //Realign
+    mMenuBuilder->addAction(makeAction(DIcon("align-stack-pointer"), tr("Align Stack Pointer"), SLOT(realignSlot())), [this](QMenu*)
+    {
+        return (mCsp & (sizeof(duint) - 1)) != 0;
+    });
 
     // Modify
-    mModifyAction = new QAction(DIcon("modify.png"), tr("Modify"), this);
-    connect(mModifyAction, SIGNAL(triggered()), this, SLOT(modifySlot()));
+    mMenuBuilder->addAction(makeAction(DIcon("modify"), tr("Modify"), SLOT(modifySlot())));
 
-    auto cspIcon = DIcon("neworigin.png");
-    auto cbpIcon = DIcon("cbp.png");
+    auto binaryMenu = new MenuBuilder(this);
+
+    //Binary->Edit
+    binaryMenu->addAction(makeShortcutAction(DIcon("binary_edit"), tr("&Edit"), SLOT(binaryEditSlot()), "ActionBinaryEdit"));
+
+    //Binary->Fill
+    binaryMenu->addAction(makeShortcutAction(DIcon("binary_fill"), tr("&Fill..."), SLOT(binaryFillSlot()), "ActionBinaryFill"));
+
+    //Binary->Separator
+    binaryMenu->addSeparator();
+
+    //Binary->Copy
+    binaryMenu->addAction(makeShortcutAction(DIcon("binary_copy"), tr("&Copy"), SLOT(binaryCopySlot()), "ActionBinaryCopy"));
+
+    //Binary->Paste
+    binaryMenu->addAction(makeShortcutAction(DIcon("binary_paste"), tr("&Paste"), SLOT(binaryPasteSlot()), "ActionBinaryPaste"));
+
+    //Binary->Paste (Ignore Size)
+    binaryMenu->addAction(makeShortcutAction(DIcon("binary_paste_ignoresize"), tr("Paste (&Ignore Size)"), SLOT(binaryPasteIgnoreSizeSlot()), "ActionBinaryPasteIgnoreSize"));
+
+    mMenuBuilder->addMenu(makeMenu(DIcon("binary"), tr("B&inary")), binaryMenu);
+
+    auto copyMenu = new MenuBuilder(this);
+    copyMenu->addAction(mCopySelection);
+    copyMenu->addAction(mCopyAddress);
+    copyMenu->addAction(mCopyRva, [this](QMenu*)
+    {
+        return DbgFunctions()->ModBaseFromAddr(rvaToVa(getInitialSelection())) != 0;
+    });
+
+    //Copy->DWORD/QWORD
+    QString ptrName = ArchValue(tr("&DWORD"), tr("&QWORD"));
+    copyMenu->addAction(makeAction(ptrName, SLOT(copyPtrColumnSlot())));
+
+    //Copy->Comments
+    copyMenu->addAction(makeAction(tr("&Comments"), SLOT(copyCommentsColumnSlot())));
+
+    mMenuBuilder->addMenu(makeMenu(DIcon("copy"), tr("&Copy")), copyMenu);
+
+    //Breakpoint (hardware access) menu
+    auto hardwareAccessMenu = makeMenu(DIcon("breakpoint_access"), tr("Hardware, Access"));
+    hardwareAccessMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_byte"), tr("&Byte"), "bphws $, r, 1"));
+    hardwareAccessMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_word"), tr("&Word"), "bphws $, r, 2"));
+    hardwareAccessMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_dword"), tr("&Dword"), "bphws $, r, 4"));
 #ifdef _WIN64
-    mGotoSp = new QAction(cspIcon, tr("Follow R&SP"), this);
-    mGotoBp = new QAction(cbpIcon, tr("Follow R&BP"), this);
-#else
-    mGotoSp = new QAction(cspIcon, tr("Follow E&SP"), this);
-    mGotoBp = new QAction(cbpIcon, tr("Follow E&BP"), this);
+    hardwareAccessMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_qword"), tr("&Qword"), "bphws $, r, 8"));
 #endif //_WIN64
-    mGotoSp->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mGotoSp);
-    connect(mGotoSp, SIGNAL(triggered()), this, SLOT(gotoSpSlot()));
-    connect(mGotoBp, SIGNAL(triggered()), this, SLOT(gotoBpSlot()));
 
-    mFreezeStack = new QAction(DIcon("freeze.png"), tr("Freeze the stack"), this);
-    this->addAction(mFreezeStack);
-    connect(mFreezeStack, SIGNAL(triggered()), this, SLOT(freezeStackSlot()));
+    //Breakpoint (hardware write) menu
+    auto hardwareWriteMenu = makeMenu(DIcon("breakpoint_write"), tr("Hardware, Write"));
+    hardwareWriteMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_byte"), tr("&Byte"), "bphws $, w, 1"));
+    hardwareWriteMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_word"), tr("&Word"), "bphws $, w, 2"));
+    hardwareWriteMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_dword"), tr("&Dword"), "bphws $, w, 4"));
+#ifdef _WIN64
+    hardwareWriteMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_qword"), tr("&Qword"), "bphws $, r, 8"));
+#endif //_WIN64
+
+    //Breakpoint (remove hardware)
+    auto hardwareRemove = mCommonActions->makeCommandAction(DIcon("breakpoint_remove"), tr("Remove &Hardware"), "bphwc $");
+
+    //Breakpoint (memory access) menu
+    auto memoryAccessMenu = makeMenu(DIcon("breakpoint_memory_access"), tr("Memory, Access"));
+    memoryAccessMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_memory_singleshoot"), tr("&Singleshoot"), "bpm $, 0, a"));
+    memoryAccessMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_memory_restore_on_hit"), tr("&Restore on hit"), "bpm $, 1, a"));
+
+    //Breakpoint (memory write) menu
+    auto memoryWriteMenu = makeMenu(DIcon("breakpoint_memory_write"), tr("Memory, Write"));
+    memoryWriteMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_memory_singleshoot"), tr("&Singleshoot"), "bpm $, 0, w"));
+    memoryWriteMenu->addAction(mCommonActions->makeCommandAction(DIcon("breakpoint_memory_restore_on_hit"), tr("&Restore on hit"), "bpm $, 1, w"));
+
+    //Breakpoint (remove memory) menu
+    auto memoryRemove = mCommonActions->makeCommandAction(DIcon("breakpoint_remove"), tr("Remove &Memory"), "bpmc $");
+
+    //Breakpoint menu
+    auto breakpointMenu = new MenuBuilder(this);
+
+    //Breakpoint menu
+    breakpointMenu->addBuilder(new MenuBuilder(this, [ = ](QMenu * menu)
+    {
+        duint selectedAddr = rvaToVa(getInitialSelection());
+        if(DbgGetBpxTypeAt(selectedAddr) & bp_hardware) //hardware breakpoint set
+        {
+            menu->addAction(hardwareRemove);
+        }
+        else //memory breakpoint not set
+        {
+            menu->addMenu(hardwareAccessMenu);
+            menu->addMenu(hardwareWriteMenu);
+        }
+
+        menu->addSeparator();
+
+        if(DbgGetBpxTypeAt(selectedAddr) & bp_memory) //memory breakpoint set
+        {
+            menu->addAction(memoryRemove);
+        }
+        else //memory breakpoint not set
+        {
+            menu->addMenu(memoryAccessMenu);
+            menu->addMenu(memoryWriteMenu);
+        }
+        return true;
+    }));
+    mMenuBuilder->addMenu(makeMenu(DIcon("breakpoint"), tr("Brea&kpoint")), breakpointMenu);
+
+    // Restore Selection
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("eraser"), tr("&Restore selection"), SLOT(undoSelectionSlot()), "ActionUndoSelection"), [this](QMenu*)
+    {
+        dsint start = rvaToVa(getSelectionStart());
+        dsint end = rvaToVa(getSelectionEnd());
+        return DbgFunctions()->PatchInRange(start, end);
+    });
 
     //Find Pattern
-    mFindPatternAction = new QAction(DIcon("search-for.png"), tr("&Find Pattern..."), this);
-    mFindPatternAction->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mFindPatternAction);
-    connect(mFindPatternAction, SIGNAL(triggered()), this, SLOT(findPattern()));
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("search-for"), tr("&Find Pattern..."), SLOT(findPattern()), "ActionFindPattern"));
+
+    //Follow CSP
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("neworigin"), ArchValue(tr("Follow E&SP"), tr("Follow R&SP")), SLOT(gotoCspSlot()), "ActionGotoOrigin"));
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("cbp"), ArchValue(tr("Follow E&BP"), tr("Follow R&BP")), SLOT(gotoCbpSlot()), "ActionGotoCBP"), [](QMenu*)
+    {
+        return DbgMemIsValidReadPtr(DbgValFromString("cbp"));
+    });
+
+    auto gotoMenu = new MenuBuilder(this);
 
     //Go to Expression
-    mGotoExpression = new QAction(DIcon("geolocation-goto.png"), tr("Go to &Expression"), this);
-    mGotoExpression->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mGotoExpression);
-    connect(mGotoExpression, SIGNAL(triggered()), this, SLOT(gotoExpressionSlot()));
+    gotoMenu->addAction(makeShortcutAction(DIcon("geolocation-goto"), tr("Go to &Expression"), SLOT(gotoExpressionSlot()), "ActionGotoExpression"));
+
+    //Go to Base of Stack Frame
+    gotoMenu->addAction(makeShortcutAction(DIcon("neworigin"), tr("Go to Base of Stack Frame"), SLOT(gotoFrameBaseSlot()), "ActionGotoBaseOfStackFrame"));
+
+    //Go to Previous Frame
+    gotoMenu->addAction(makeShortcutAction(DIcon("previous"), tr("Go to Previous Stack Frame"), SLOT(gotoPreviousFrameSlot()), "ActionGotoPrevStackFrame"));
+
+    //Go to Next Frame
+    gotoMenu->addAction(makeShortcutAction(DIcon("next"), tr("Go to Next Stack Frame"), SLOT(gotoNextFrameSlot()), "ActionGotoNextStackFrame"));
 
     //Go to Previous
-    mGotoPrevious = new QAction(DIcon("previous.png"), tr("Go to Previous"), this);
-    mGotoPrevious->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mGotoPrevious);
-    connect(mGotoPrevious, SIGNAL(triggered(bool)), this, SLOT(gotoPreviousSlot()));
+    gotoMenu->addAction(makeShortcutAction(DIcon("previous"), tr("Go to Previous"), SLOT(gotoPreviousSlot()), "ActionGotoPrevious"), [this](QMenu*)
+    {
+        return mHistory.historyHasPrev();
+    });
 
     //Go to Next
-    mGotoNext = new QAction(DIcon("next.png"), tr("Go to Next"), this);
-    mGotoNext->setShortcutContext(Qt::WidgetShortcut);
-    this->addAction(mGotoNext);
-    connect(mGotoNext, SIGNAL(triggered(bool)), this, SLOT(gotoNextSlot()));
+    gotoMenu->addAction(makeShortcutAction(DIcon("next"), tr("Go to Next"), SLOT(gotoNextSlot()), "ActionGotoNext"), [this](QMenu*)
+    {
+        return mHistory.historyHasNext();
+    });
+
+    mMenuBuilder->addMenu(makeMenu(DIcon("goto"), tr("&Go to")), gotoMenu);
+
+    //Freeze the stack
+    mMenuBuilder->addAction(mFreezeStack = makeShortcutAction(DIcon("freeze"), tr("Freeze the stack"), SLOT(freezeStackSlot()), "ActionFreezeStack"));
+    mFreezeStack->setCheckable(true);
+
+    //Follow in Memory Map
+    mCommonActions->build(mMenuBuilder, CommonActions::ActionMemoryMap | CommonActions::ActionDisplayType | CommonActions::ActionDump | CommonActions::ActionDumpData);
+
+    //Follow in Stack
+    auto followStackName = ArchValue(tr("Follow DWORD in &Stack"), tr("Follow QWORD in &Stack"));
+    mFollowStack = makeAction(DIcon("stack"), followStackName, SLOT(followStackSlot()));
+    mFollowStack->setShortcutContext(Qt::WidgetShortcut);
+    mFollowStack->setShortcut(QKeySequence("enter"));
+    mMenuBuilder->addAction(mFollowStack, [this](QMenu*)
+    {
+        duint ptr;
+        if(!DbgMemRead(rvaToVa(getInitialSelection()), (unsigned char*)&ptr, sizeof(ptr)))
+            return false;
+        duint stackBegin = mMemPage->getBase();
+        duint stackEnd = stackBegin + mMemPage->getSize();
+        return ptr >= stackBegin && ptr < stackEnd;
+    });
 
     //Follow in Disassembler
-    auto disasmIcon = DIcon(ArchValue("processor32.png", "processor64.png"));
-    mFollowDisasm = new QAction(disasmIcon, tr("&Follow in Disassembler"), this);
+    auto disasmIcon = DIcon(ArchValue("processor32", "processor64"));
+    mFollowDisasm = makeAction(disasmIcon, ArchValue(tr("&Follow DWORD in Disassembler"), tr("&Follow QWORD in Disassembler")), SLOT(followDisasmSlot()));
     mFollowDisasm->setShortcutContext(Qt::WidgetShortcut);
     mFollowDisasm->setShortcut(QKeySequence("enter"));
-    this->addAction(mFollowDisasm);
-    connect(mFollowDisasm, SIGNAL(triggered()), this, SLOT(followDisasmSlot()));
-    connect(this, SIGNAL(selectionUpdated()), this, SLOT(selectionUpdatedSlot()));
-
-    //Follow in Dump
-    auto followDumpName = ArchValue(tr("Follow DWORD in &Dump"), tr("Follow QWORD in &Dump"));
-    mFollowDump = new QAction(DIcon("dump.png"), followDumpName, this);
-    connect(mFollowDump, SIGNAL(triggered()), this, SLOT(followDumpSlot()));
-
-    auto followDumpMenuName = ArchValue(tr("&Follow DWORD in Dump"), tr("&Follow QWORD in Dump"));
-    mFollowInDumpMenu = new QMenu(followDumpMenuName, this);
-
-    int maxDumps = mMultiDump->getMaxCPUTabs();
-    for(int i = 0; i < maxDumps; i++)
+    mMenuBuilder->addAction(mFollowDisasm, [this](QMenu*)
     {
-        QAction* action = new QAction(tr("Dump %1").arg(i + 1), this);
-        connect(action, SIGNAL(triggered()), this, SLOT(followinDumpNSlot()));
-        mFollowInDumpMenu->addAction(action);
-        mFollowInDumpActions.push_back(action);
-    }
+        duint ptr;
+        return DbgMemRead(rvaToVa(getInitialSelection()), (unsigned char*)&ptr, sizeof(ptr)) && DbgMemIsValidReadPtr(ptr);
+    });
 
-    auto followStackName = ArchValue(tr("Follow DWORD in &Stack"), tr("Follow QWORD in &Stack"));
-    mFollowStack = new QAction(DIcon("stack.png"), followStackName, this);
-    connect(mFollowStack, SIGNAL(triggered()), this, SLOT(followStackSlot()));
+    //Follow PTR in Dump
+    mCommonActions->build(mMenuBuilder, CommonActions::ActionDumpN | CommonActions::ActionWatch);
+
+    duint addressColorCount = ConfigUint("Colors", "AddressColorCount");
+    MenuBuilder* colorMenu = new MenuBuilder(this);
+    for(duint i = 0; i < addressColorCount; i++)
+    {
+        char addressColor[MAX_SETTING_SIZE] = "";
+        if(BridgeSettingGet("Colors", QString("AddressColor%1").arg(i).toUtf8().constData(), addressColor))
+        {
+            QAction* action = makeActionColor(QColor(addressColor), SLOT(setAddressColorSlot()));
+            action->setData(uint(i + 1));
+            colorMenu->addAction(action);
+        }
+    }
+    colorMenu->addAction(makeAction(DIcon("eraser"), tr("Clear"), SLOT(clearAddressColorSlot())));
+    mMenuBuilder->addMenu(makeMenu(DIcon("color-swatches"), tr("Color")), colorMenu);
+
+    mMenuBuilder->addAction(makeAction(tr("Edit columns..."), SLOT(editColumnDialog())));
 
     mPluginMenu = new QMenu(this);
-    mPluginMenu->setIcon(DIcon("plugin.png"));
     Bridge::getBridge()->emitMenuAddToList(this, mPluginMenu, GUI_STACK_MENU);
 
-    refreshShortcutsSlot();
-    connect(Config(), SIGNAL(shortcutsUpdated()), this, SLOT(refreshShortcutsSlot()));
+    mMenuBuilder->addSeparator();
+    mMenuBuilder->addBuilder(new MenuBuilder(this, [this](QMenu * menu)
+    {
+        DbgMenuPrepare(GUI_STACK_MENU);
+        menu->addActions(mPluginMenu->actions());
+        return true;
+    }));
+
+    mMenuBuilder->loadFromConfig();
 }
 
 void CPUStack::updateFreezeStackAction()
 {
-    QFont font = mFreezeStack->font();
-
     if(bStackFrozen)
-    {
-        font.setBold(true);
-        mFreezeStack->setFont(font);
         mFreezeStack->setText(tr("Unfreeze the stack"));
-    }
     else
-    {
-        font.setBold(false);
-        mFreezeStack->setFont(font);
         mFreezeStack->setText(tr("Freeze the stack"));
-    }
+    mFreezeStack->setChecked(bStackFrozen);
 }
 
-void CPUStack::refreshShortcutsSlot()
+void CPUStack::getColumnRichText(duint col, duint rva, RichTextPainter::List & richText) const
 {
-    mBinaryEditAction->setShortcut(ConfigShortcut("ActionBinaryEdit"));
-    mBinaryFillAction->setShortcut(ConfigShortcut("ActionBinaryFill"));
-    mBinaryCopyAction->setShortcut(ConfigShortcut("ActionBinaryCopy"));
-    mBinaryPasteAction->setShortcut(ConfigShortcut("ActionBinaryPaste"));
-    mBinaryPasteIgnoreSizeAction->setShortcut(ConfigShortcut("ActionBinaryPasteIgnoreSize"));
-    mUndoSelection->setShortcut(ConfigShortcut("ActionUndoSelection"));
-    mGotoSp->setShortcut(ConfigShortcut("ActionGotoOrigin"));
-    mFindPatternAction->setShortcut(ConfigShortcut("ActionFindPattern"));
-    mGotoExpression->setShortcut(ConfigShortcut("ActionGotoExpression"));
-    mGotoPrevious->setShortcut(ConfigShortcut("ActionGotoPrevious"));
-    mGotoNext->setShortcut(ConfigShortcut("ActionGotoNext"));
-}
+    // Compute VA
+    duint va = rvaToVa(rva);
 
-void CPUStack::getColumnRichText(int col, dsint rva, RichTextPainter::List & richText)
-{
-    // Compute RVA
-    dsint wRva = rva;
-    duint wVa = rvaToVa(wRva);
-
-    bool wActiveStack = true;
-    if(wVa < mCsp) //inactive stack
-        wActiveStack = false;
+    bool activeStack = (va >= mCsp); //inactive stack
 
     STACK_COMMENT comment;
     RichTextPainter::CustomRichText_t curData;
-    curData.highlight = false;
+    curData.underline = false;
     curData.flags = RichTextPainter::FlagColor;
-    curData.textColor = textColor;
+    curData.textColor = mTextColor;
 
     if(col && mDescriptor.at(col - 1).isData == true) //paint stack data
     {
         HexDump::getColumnRichText(col, rva, richText);
-        if(!wActiveStack)
+        if(!activeStack)
         {
             QColor inactiveColor = ConfigColor("StackInactiveTextColor");
             for(int i = 0; i < int(richText.size()); i++)
@@ -337,14 +350,26 @@ void CPUStack::getColumnRichText(int col, dsint rva, RichTextPainter::List & ric
             }
         }
     }
-    else if(col && DbgStackCommentGet(rvaToVa(wRva), &comment)) //paint stack comments
+    else if(col && DbgStackCommentGet(va, &comment)) //paint stack comments
     {
-        if(wActiveStack)
+        if(activeStack)
         {
             if(*comment.color)
-                curData.textColor = QColor(QString(comment.color));
+            {
+                if(comment.color[0] == '!')
+                {
+                    if(strcmp(comment.color, "!sehclr") == 0)
+                        curData.textColor = mStackSEHChainColor;
+                    else if(strcmp(comment.color, "!rtnclr") == 0)
+                        curData.textColor = mStackReturnToColor;
+                    else
+                        curData.textColor = mTextColor;
+                }
+                else
+                    curData.textColor = QColor(QString(comment.color));
+            }
             else
-                curData.textColor = textColor;
+                curData.textColor = mTextColor;
         }
         else
             curData.textColor = ConfigColor("StackInactiveTextColor");
@@ -355,27 +380,24 @@ void CPUStack::getColumnRichText(int col, dsint rva, RichTextPainter::List & ric
         HexDump::getColumnRichText(col, rva, richText);
 }
 
-QString CPUStack::paintContent(QPainter* painter, dsint rowBase, int rowOffset, int col, int x, int y, int w, int h)
+QString CPUStack::paintContent(QPainter* painter, duint row, duint col, int x, int y, int w, int h)
 {
     // Compute RVA
-    int wBytePerRowCount = getBytePerRowCount();
-    dsint wRva = (rowBase + rowOffset) * wBytePerRowCount - mByteOffset;
-    duint wVa = rvaToVa(wRva);
+    auto bytePerRowCount = getBytePerRowCount();
+    dsint rva = row * bytePerRowCount - mByteOffset;
+    duint va = rvaToVa(rva);
 
-    // This sets the first visible row to be selected when stack is frozen, so that we can scroll the stack without it being reset to first selection
-    if(bStackFrozen && rowOffset == 0)
-        setSingleSelection(wRva);
-
-    bool wIsSelected = isSelected(wRva);
-    if(wIsSelected) //highlight if selected
-        painter->fillRect(QRect(x, y, w, h), QBrush(selectionColor));
+    bool rowSelected = isSelected(rva);
+    if(rowSelected) //highlight if selected
+        painter->fillRect(QRect(x, y, w, h), QBrush(mSelectionColor));
 
     if(col == 0) // paint stack address
     {
         QColor background;
-        if(DbgGetLabelAt(wVa, SEG_DEFAULT, nullptr)) //label
+        char labelText[MAX_LABEL_SIZE] = "";
+        if(DbgGetLabelAt(va, SEG_DEFAULT, labelText)) //label
         {
-            if(wVa == mCsp) //CSP
+            if(va == mCsp) //CSP
             {
                 background = ConfigColor("StackCspBackgroundColor");
                 painter->setPen(QPen(ConfigColor("StackCspColor")));
@@ -388,12 +410,12 @@ QString CPUStack::paintContent(QPainter* painter, dsint rowBase, int rowOffset, 
         }
         else //no label
         {
-            if(wVa == mCsp) //CSP
+            if(va == mCsp) //CSP
             {
                 background = ConfigColor("StackCspBackgroundColor");
                 painter->setPen(QPen(ConfigColor("StackCspColor")));
             }
-            else if(wIsSelected) //selected normal address
+            else if(rowSelected) //selected normal address
             {
                 background = ConfigColor("StackSelectedAddressBackgroundColor");
                 painter->setPen(QPen(ConfigColor("StackSelectedAddressColor"))); //black address (DisassemblySelectedAddressColor)
@@ -406,104 +428,94 @@ QString CPUStack::paintContent(QPainter* painter, dsint rowBase, int rowOffset, 
         }
         if(background.alpha())
             painter->fillRect(QRect(x, y, w, h), QBrush(background)); //fill background when defined
-        painter->drawText(QRect(x + 4, y , w - 4 , h), Qt::AlignVCenter | Qt::AlignLeft, makeAddrText(wVa));
-        return "";
+        painter->drawText(QRect(x + 4, y, w - 4, h), Qt::AlignVCenter | Qt::AlignLeft, makeAddrText(va));
+        return QString();
     }
-    return HexDump::paintContent(painter, rowBase, rowOffset, col, x, y, w, h);;
+    else if(col == 1) // paint stack data
+    {
+        if(mCallstack.size())
+        {
+            int stackFrameBitfield = 0; // 0:none, 1:top of stack frame, 2:bottom of stack frame, 4:middle of stack frame
+            int party = 0;
+            if(va >= mCallstack[0].addr)
+            {
+                for(size_t i = 0; i < mCallstack.size() - 1; i++)
+                {
+                    if(va >= mCallstack[i].addr && va < mCallstack[i + 1].addr)
+                    {
+                        stackFrameBitfield |= (mCallstack[i].addr == va) ? 1 : 0;
+                        stackFrameBitfield |= (mCallstack[i + 1].addr == va + sizeof(duint)) ? 2 : 0;
+                        if(stackFrameBitfield == 0)
+                            stackFrameBitfield = 4;
+                        party = mCallstack[i].party;
+                        break;
+                    }
+                }
+                // draw stack frame
+                if(stackFrameBitfield == 0)
+                    return HexDump::paintContent(painter, row, 1, x, y, w, h);
+                else
+                {
+                    int height = getRowHeight();
+                    int halfHeight = height / 2;
+                    int width = 5;
+                    int offset = 2;
+                    auto result = HexDump::paintContent(painter, row, 1, x + (width - 2), y, w - (width - 2), h);
+                    if(party == mod_user)
+                        painter->setPen(QPen(mUserStackFrameColor, 2));
+                    else
+                        painter->setPen(QPen(mSystemStackFrameColor, 2));
+                    if((stackFrameBitfield & 1) != 0)
+                    {
+                        painter->drawLine(x + width, y + halfHeight / 2, x + offset, y + halfHeight / 2);
+                        painter->drawLine(x + offset, y + halfHeight / 2, x + offset, y + halfHeight);
+                    }
+                    else
+                        painter->drawLine(x + offset, y, x + offset, y + halfHeight);
+                    if((stackFrameBitfield & 2) != 0)
+                    {
+                        painter->drawLine(x + width, y + height / 4 * 3, x + offset, y + height / 4 * 3);
+                        painter->drawLine(x + offset, y + height / 4 * 3, x + offset, y + halfHeight);
+                    }
+                    else
+                        painter->drawLine(x + offset, y + height, x + offset, y + halfHeight);
+                    return result;
+                }
+            }
+            else
+                return HexDump::paintContent(painter, row, 1, x, y, w, h);
+        }
+        else
+            return HexDump::paintContent(painter, row, 1, x, y, w, h);
+    }
+    else
+        return HexDump::paintContent(painter, row, col, x, y, w, h);
 }
 
 void CPUStack::contextMenuEvent(QContextMenuEvent* event)
 {
-    dsint selectedAddr = rvaToVa(getInitialSelection());
-
-    if(!DbgIsDebugging())
-        return;
-
-    QMenu wMenu(this); //create context menu
-    wMenu.addAction(mModifyAction);
-    wMenu.addMenu(mBinaryMenu);
-    QMenu wCopyMenu(tr("&Copy"), this);
-    wCopyMenu.setIcon(DIcon("copy.png"));
-    wCopyMenu.addAction(mCopySelection);
-    wCopyMenu.addAction(mCopyAddress);
-    if(DbgFunctions()->ModBaseFromAddr(selectedAddr))
-        wCopyMenu.addAction(mCopyRva);
-    wMenu.addMenu(&wCopyMenu);
-    wMenu.addMenu(mBreakpointMenu);
-    dsint start = rvaToVa(getSelectionStart());
-    dsint end = rvaToVa(getSelectionEnd());
-    if(DbgFunctions()->PatchInRange(start, end)) //nothing patched in selected range
-        wMenu.addAction(mUndoSelection);
-    wMenu.addAction(mFindPatternAction);
-    wMenu.addAction(mGotoSp);
-    wMenu.addAction(mGotoBp);
-    wMenu.addAction(mFreezeStack);
-    wMenu.addAction(mGotoExpression);
-    if(historyHasPrev())
-        wMenu.addAction(mGotoPrevious);
-    if(historyHasNext())
-        wMenu.addAction(mGotoNext);
-
-    duint selectedData;
-    if(mMemPage->read((byte_t*)&selectedData, getInitialSelection(), sizeof(duint)))
-        if(DbgMemIsValidReadPtr(selectedData)) //data is a pointer
-        {
-            duint stackBegin = mMemPage->getBase();
-            duint stackEnd = stackBegin + mMemPage->getSize();
-            if(selectedData >= stackBegin && selectedData < stackEnd)
-                wMenu.addAction(mFollowStack);
-            wMenu.addAction(mFollowDisasm);
-            wMenu.addAction(mFollowDump);
-            wMenu.addMenu(mFollowInDumpMenu);
-        }
-
-    wMenu.addSeparator();
-    wMenu.addActions(mPluginMenu->actions());
-
-
-    if(DbgGetBpxTypeAt(selectedAddr) & bp_hardware) //hardware breakpoint set
-    {
-        mBreakpointHardwareAccessMenu->menuAction()->setVisible(false);
-        mBreakpointHardwareWriteMenu->menuAction()->setVisible(false);
-        mBreakpointHardwareRemove->setVisible(true);
-    }
-    else //hardware breakpoint not set
-    {
-        mBreakpointHardwareAccessMenu->menuAction()->setVisible(true);
-        mBreakpointHardwareWriteMenu->menuAction()->setVisible(true);
-        mBreakpointHardwareRemove->setVisible(false);
-    }
-    if(DbgGetBpxTypeAt(selectedAddr) & bp_memory) //memory breakpoint set
-    {
-        mBreakpointMemoryAccessMenu->menuAction()->setVisible(false);
-        mBreakpointMemoryWriteMenu->menuAction()->setVisible(false);
-        mBreakpointMemoryRemove->setVisible(true);
-    }
-    else //memory breakpoint not set
-    {
-        mBreakpointMemoryAccessMenu->menuAction()->setVisible(true);
-        mBreakpointMemoryWriteMenu->menuAction()->setVisible(true);
-        mBreakpointMemoryRemove->setVisible(false);
-    }
-
-    wMenu.exec(event->globalPos());
+    QMenu menu(this); //create context menu
+    mMenuBuilder->build(&menu);
+    menu.exec(event->globalPos());
 }
 
 void CPUStack::mouseDoubleClickEvent(QMouseEvent* event)
 {
-    if(event->button() != Qt::LeftButton)
+    if(event->button() != Qt::LeftButton || !DbgIsDebugging())
         return;
     switch(getColumnIndexFromX(event->x()))
     {
     case 0: //address
     {
         //very ugly way to calculate the base of the current row (no clue why it works)
-        dsint deltaRowBase = getInitialSelection() % getBytePerRowCount() + mByteOffset;
+        auto deltaRowBase = getInitialSelection() % getBytePerRowCount() + mByteOffset;
         if(deltaRowBase >= getBytePerRowCount())
             deltaRowBase -= getBytePerRowCount();
         dsint mSelectedVa = rvaToVa(getInitialSelection() - deltaRowBase);
         if(mRvaDisplayEnabled && mSelectedVa == mRvaDisplayBase)
+        {
             mRvaDisplayEnabled = false;
+        }
         else
         {
             mRvaDisplayEnabled = true;
@@ -514,36 +526,183 @@ void CPUStack::mouseDoubleClickEvent(QMouseEvent* event)
     }
     break;
 
-    default:
+    case 1: // value
     {
         modifySlot();
+    }
+    break;
+
+    default:
+    {
+        duint va = rvaToVa(getInitialSelection());
+        STACK_COMMENT comment;
+        if(DbgStackCommentGet(va, &comment) && strcmp(comment.color, "!rtnclr") == 0)
+            followDisasmSlot();
     }
     break;
     }
 }
 
-void CPUStack::stackDumpAt(duint addr, duint csp)
+void CPUStack::wheelEvent(QWheelEvent* event)
 {
-    setFocus();
-    addVaToHistory(addr);
-    mCsp = csp;
-    printDumpAt(addr);
+    if(event->modifiers() == Qt::NoModifier)
+        AbstractTableView::wheelEvent(event);
+    else if(event->modifiers() == Qt::ControlModifier) // Zoom
+        Config()->zoomFont("Stack", event);
 }
 
-void CPUStack::gotoSpSlot()
+void CPUStack::stackDumpAt(duint addr, duint csp)
+{
+    if(DbgMemIsValidReadPtr(addr))
+        mHistory.addVaToHistory(addr);
+    mCsp = csp;
+
+    // Get the callstack
+    DBGCALLSTACK callstack;
+    memset(&callstack, 0, sizeof(DBGCALLSTACK));
+    DbgFunctions()->GetCallStack(&callstack);
+    mCallstack.resize(callstack.total);
+    if(mCallstack.size())
+    {
+        // callstack data highest >> lowest
+        std::qsort(callstack.entries, callstack.total, sizeof(DBGCALLSTACKENTRY), [](const void* a, const void* b)
+        {
+            auto p = (const DBGCALLSTACKENTRY*)a;
+            auto q = (const DBGCALLSTACKENTRY*)b;
+            if(p->addr < q->addr)
+                return -1;
+            else
+                return 1;
+        });
+        for(size_t i = 0; i < mCallstack.size(); i++)
+        {
+            mCallstack[i].addr = callstack.entries[i].addr;
+            mCallstack[i].party = DbgFunctions()->ModGetParty(callstack.entries[i].to);
+        }
+        BridgeFree(callstack.entries);
+    }
+    if(!addr)
+    {
+        reloadData();
+        return;
+    }
+    bool isInvisible;
+    isInvisible = (addr < mMemPage->va(getTableOffsetRva())) || (addr >= mMemPage->va(getTableOffsetRva() + getViewableRowsCount() * getBytePerRowCount()));
+
+    printDumpAt(addr, true, true, isInvisible || addr == csp);
+}
+
+void CPUStack::updateSlot()
 {
     if(!DbgIsDebugging())
         return;
+    // Get the callstack
+    DBGCALLSTACK callstack;
+    memset(&callstack, 0, sizeof(DBGCALLSTACK));
+    DbgFunctions()->GetCallStack(&callstack);
+    mCallstack.resize(callstack.total);
+    if(mCallstack.size())
+    {
+        // callstack data highest >> lowest
+        std::qsort(callstack.entries, callstack.total, sizeof(DBGCALLSTACKENTRY), [](const void* a, const void* b)
+        {
+            auto p = (const DBGCALLSTACKENTRY*)a;
+            auto q = (const DBGCALLSTACKENTRY*)b;
+            if(p->addr < q->addr)
+                return -1;
+            else
+                return 1;
+        });
+        for(size_t i = 0; i < mCallstack.size(); i++)
+        {
+            mCallstack[i].addr = callstack.entries[i].addr;
+            mCallstack[i].party = DbgFunctions()->ModGetParty(callstack.entries[i].to);
+        }
+        BridgeFree(callstack.entries);
+    }
+}
+
+void CPUStack::disasmSelectionChanged(duint parVA)
+{
+    // When the selected instruction is changed, select the argument that is in the stack.
+    DISASM_INSTR instr;
+    if(!DbgIsDebugging() || !DbgMemIsValidReadPtr(parVA))
+        return;
+    DbgDisasmAt(parVA, &instr);
+
+    duint underlineStart = 0;
+    duint underlineEnd = 0;
+
+    for(int i = 0; i < instr.argcount; i++)
+    {
+        const DISASM_ARG & arg = instr.arg[i];
+        if(arg.type == arg_memory)
+        {
+            if(arg.value >= mMemPage->getBase() && arg.value < mMemPage->getBase() + mMemPage->getSize())
+            {
+                if(Config()->getBool("Gui", "AutoFollowInStack") && !bStackFrozen)
+                {
+                    //TODO: When the stack is unaligned?
+                    stackDumpAt(arg.value & (~(sizeof(void*) - 1)), mCsp);
+                }
+                else
+                {
+                    BASIC_INSTRUCTION_INFO info;
+                    DbgDisasmFastAt(parVA, &info);
+                    underlineStart = arg.value;
+                    underlineEnd = mUnderlineRangeStartVa + info.memory.size - 1;
+                }
+                break;
+            }
+        }
+    }
+
+    if(mUnderlineRangeStartVa != underlineStart || mUnderlineRangeEndVa != underlineEnd)
+    {
+        mUnderlineRangeStartVa = underlineStart;
+        mUnderlineRangeEndVa = underlineEnd;
+        reloadData();
+    }
+}
+
+void CPUStack::gotoCspSlot()
+{
     DbgCmdExec("sdump csp");
 }
 
-void CPUStack::gotoBpSlot()
+void CPUStack::gotoCbpSlot()
 {
-#ifdef _WIN64
-    DbgCmdExec("sdump rbp");
-#else
-    DbgCmdExec("sdump ebp");
-#endif //_WIN64
+    DbgCmdExec("sdump cbp");
+}
+
+int CPUStack::getCurrentFrame(const std::vector<CPUStack::CPUCallStack> & mCallstack, duint va)
+{
+    if(mCallstack.size())
+        for(size_t i = 0; i < mCallstack.size() - 1; i++)
+            if(va >= mCallstack[i].addr && va < mCallstack[i + 1].addr)
+                return int(i);
+    return -1;
+}
+
+void CPUStack::gotoFrameBaseSlot()
+{
+    int frame = getCurrentFrame(mCallstack, rvaToVa(getInitialSelection()));
+    if(frame != -1)
+        DbgCmdExec(QString("sdump \"%1\"").arg(ToPtrString(mCallstack[frame].addr)));
+}
+
+void CPUStack::gotoNextFrameSlot()
+{
+    int frame = getCurrentFrame(mCallstack, rvaToVa(getInitialSelection()));
+    if(frame != -1 && frame + 1 < int(mCallstack.size()))
+        DbgCmdExec(QString("sdump \"%1\"").arg(ToPtrString(mCallstack[frame + 1].addr)));
+}
+
+void CPUStack::gotoPreviousFrameSlot()
+{
+    int frame = getCurrentFrame(mCallstack, rvaToVa(getInitialSelection()));
+    if(frame > 0)
+        DbgCmdExec(QString("sdump \"%1\"").arg(ToPtrString(mCallstack[frame - 1].addr)));
 }
 
 void CPUStack::gotoExpressionSlot()
@@ -557,28 +716,19 @@ void CPUStack::gotoExpressionSlot()
     mGoto->validRangeStart = base;
     mGoto->validRangeEnd = base + size;
     mGoto->setWindowTitle(tr("Enter expression to follow in Stack..."));
+    mGoto->setInitialExpression(ToPtrString(rvaToVa(getInitialSelection())));
     if(mGoto->exec() == QDialog::Accepted)
     {
-        QString cmd;
-        DbgCmdExec(cmd.sprintf("sdump \"%s\"", mGoto->expressionText.toUtf8().constData()).toUtf8().constData());
+        duint value = DbgValFromString(mGoto->expressionText.toUtf8().constData());
+        DbgCmdExec(QString().sprintf("sdump %p", value));
     }
-}
-
-void CPUStack::gotoPreviousSlot()
-{
-    historyPrev();
-}
-
-void CPUStack::gotoNextSlot()
-{
-    historyNext();
 }
 
 void CPUStack::selectionGet(SELECTIONDATA* selection)
 {
     selection->start = rvaToVa(getSelectionStart());
     selection->end = rvaToVa(getSelectionEnd());
-    Bridge::getBridge()->setResult(1);
+    Bridge::getBridge()->setResult(BridgeResult::SelectionGet, 1);
 }
 
 void CPUStack::selectionSet(const SELECTIONDATA* selection)
@@ -589,13 +739,13 @@ void CPUStack::selectionSet(const SELECTIONDATA* selection)
     dsint end = selection->end;
     if(start < selMin || start >= selMax || end < selMin || end >= selMax) //selection out of range
     {
-        Bridge::getBridge()->setResult(0);
+        Bridge::getBridge()->setResult(BridgeResult::SelectionSet, 0);
         return;
     }
     setSingleSelection(start - selMin);
     expandSelectionUpTo(end - selMin);
     reloadData();
-    Bridge::getBridge()->setResult(1);
+    Bridge::getBridge()->setResult(BridgeResult::SelectionSet, 1);
 }
 void CPUStack::selectionUpdatedSlot()
 {
@@ -607,14 +757,14 @@ void CPUStack::selectionUpdatedSlot()
             duint stackEnd = stackBegin + mMemPage->getSize();
             if(selectedData >= stackBegin && selectedData < stackEnd) //data is a pointer to stack address
             {
-                this->disconnect(SIGNAL(enterPressedSignal()));
+                disconnect(SIGNAL(enterPressedSignal()));
                 connect(this, SIGNAL(enterPressedSignal()), this, SLOT(followStackSlot()));
                 mFollowDisasm->setShortcut(QKeySequence(""));
                 mFollowStack->setShortcut(QKeySequence("enter"));
             }
             else
             {
-                this->disconnect(SIGNAL(enterPressedSignal()));
+                disconnect(SIGNAL(enterPressedSignal()));
                 connect(this, SIGNAL(enterPressedSignal()), this, SLOT(followDisasmSlot()));
                 mFollowStack->setShortcut(QKeySequence(""));
                 mFollowDisasm->setShortcut(QKeySequence("enter"));
@@ -628,37 +778,9 @@ void CPUStack::followDisasmSlot()
     if(mMemPage->read((byte_t*)&selectedData, getInitialSelection(), sizeof(duint)))
         if(DbgMemIsValidReadPtr(selectedData)) //data is a pointer
         {
-            QString addrText = QString("%1").arg(selectedData, sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-            DbgCmdExec(QString("disasm " + addrText).toUtf8().constData());
+            QString addrText = ToPtrString(selectedData);
+            DbgCmdExec(QString("disasm " + addrText));
         }
-}
-
-void CPUStack::followDumpSlot()
-{
-    duint selectedData;
-    if(mMemPage->read((byte_t*)&selectedData, getInitialSelection(), sizeof(duint)))
-        if(DbgMemIsValidReadPtr(selectedData)) //data is a pointer
-        {
-            QString addrText = QString("%1").arg(selectedData, sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-            DbgCmdExec(QString("dump " + addrText).toUtf8().constData());
-        }
-}
-
-void CPUStack::followinDumpNSlot()
-{
-    duint selectedData = rvaToVa(getInitialSelection());
-
-    if(DbgMemIsValidReadPtr(selectedData))
-    {
-        for(int i = 0; i < mFollowInDumpActions.length(); i++)
-        {
-            if(mFollowInDumpActions[i] == sender())
-            {
-                QString addrText = QString("%1").arg(ToPtrString(selectedData));
-                DbgCmdExec(QString("dump [%1], %2").arg(addrText.toUtf8().constData()).arg(i).toUtf8().constData());
-            }
-        }
-    }
 }
 
 void CPUStack::followStackSlot()
@@ -667,14 +789,15 @@ void CPUStack::followStackSlot()
     if(mMemPage->read((byte_t*)&selectedData, getInitialSelection(), sizeof(duint)))
         if(DbgMemIsValidReadPtr(selectedData)) //data is a pointer
         {
-            QString addrText = QString("%1").arg(selectedData, sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-            DbgCmdExec(QString("sdump " + addrText).toUtf8().constData());
+            QString addrText = ToPtrString(selectedData);
+            DbgCmdExec(QString("sdump " + addrText));
         }
 }
 
 void CPUStack::binaryEditSlot()
 {
     HexEditDialog hexEdit(this);
+    hexEdit.showKeepSize(true);
     dsint selStart = getSelectionStart();
     dsint selSize = getSelectionEnd() - selStart + 1;
     byte_t* data = new byte_t[selSize];
@@ -696,10 +819,9 @@ void CPUStack::binaryEditSlot()
 void CPUStack::binaryFillSlot()
 {
     HexEditDialog hexEdit(this);
-    hexEdit.showKeepSize(false);
     hexEdit.mHexEdit->setOverwriteMode(false);
     dsint selStart = getSelectionStart();
-    hexEdit.setWindowTitle(tr("Fill data at %1").arg(rvaToVa(selStart), sizeof(dsint) * 2, 16, QChar('0')).toUpper());
+    hexEdit.setWindowTitle(tr("Fill data at %1").arg(ToPtrString(rvaToVa(selStart))));
     if(hexEdit.exec() != QDialog::Accepted)
         return;
     QString pattern = hexEdit.mHexEdit->pattern();
@@ -759,104 +881,33 @@ void CPUStack::binaryPasteIgnoreSizeSlot()
     GuiUpdateAllViews();
 }
 
-// Copied from "CPUDump.cpp".
-void CPUStack::hardwareAccess1Slot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bphws " + addr_text + ", r, 1").toUtf8().constData());
-}
-
-void CPUStack::hardwareAccess2Slot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bphws " + addr_text + ", r, 2").toUtf8().constData());
-}
-
-void CPUStack::hardwareAccess4Slot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bphws " + addr_text + ", r, 4").toUtf8().constData());
-}
-
-void CPUStack::hardwareAccess8Slot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bphws " + addr_text + ", r, 8").toUtf8().constData());
-}
-
-void CPUStack::hardwareWrite1Slot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bphws " + addr_text + ", w, 1").toUtf8().constData());
-}
-
-void CPUStack::hardwareWrite2Slot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bphws " + addr_text + ", w, 2").toUtf8().constData());
-}
-
-void CPUStack::hardwareWrite4Slot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bphws " + addr_text + ", w, 4").toUtf8().constData());
-}
-
-void CPUStack::hardwareWrite8Slot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bphws " + addr_text + ", w, 8").toUtf8().constData());
-}
-
-void CPUStack::hardwareRemoveSlot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bphwc " + addr_text).toUtf8().constData());
-}
-
-void CPUStack::memoryAccessSingleshootSlot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bpm " + addr_text + ", 0, r").toUtf8().constData());
-}
-
-void CPUStack::memoryAccessRestoreSlot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bpm " + addr_text + ", 1, r").toUtf8().constData());
-}
-
-void CPUStack::memoryWriteSingleshootSlot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bpm " + addr_text + ", 0, w").toUtf8().constData());
-}
-
-void CPUStack::memoryWriteRestoreSlot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bpm " + addr_text + ", 1, w").toUtf8().constData());
-}
-
-void CPUStack::memoryRemoveSlot()
-{
-    QString addr_text = QString("%1").arg(rvaToVa(getInitialSelection()), sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("bpmc " + addr_text).toUtf8().constData());
-}
-
 void CPUStack::findPattern()
 {
     HexEditDialog hexEdit(this);
-    hexEdit.showEntireBlock(true);
+    hexEdit.isDataCopiable(false);
     hexEdit.mHexEdit->setOverwriteMode(false);
     hexEdit.setWindowTitle(tr("Find Pattern..."));
+
+    // Setup find mode for stack
+    duint stackBase = DbgMemFindBaseAddr(rvaToVa(getSelectionStart()), 0);
+    duint stackSize = 0;
+    DbgMemFindBaseAddr(rvaToVa(getSelectionStart()), &stackSize);
+    duint stackEnd = stackBase + stackSize;
+    duint selectionStart = rvaToVa(getSelectionStart());
+
+    hexEdit.setupFindMode(stackBase, stackEnd, selectionStart, ConfigBool("Gui", "CPUStackStartFromSelect"));
+
     if(hexEdit.exec() != QDialog::Accepted)
         return;
+
     dsint addr = rvaToVa(getSelectionStart());
-    if(hexEdit.entireBlock())
-        addr = DbgMemFindBaseAddr(addr, 0);
-    QString addrText = QString("%1").arg(addr, sizeof(dsint) * 2, 16, QChar('0')).toUpper();
-    DbgCmdExec(QString("findall " + addrText + ", " + hexEdit.mHexEdit->pattern() + ", &data&").toUtf8().constData());
+    bool startFromSelection = hexEdit.startFromSelection();
+    Config()->setBool("Gui", "CPUStackStartFromSelect", startFromSelection);
+    if(!startFromSelection)
+        addr = stackBase;
+
+    QString addrText = ToPtrString(addr);
+    DbgCmdExec(QString("findall " + addrText + ", " + hexEdit.mHexEdit->pattern() + ", &data&"));
     emit displayReferencesWidget();
 }
 
@@ -873,33 +924,117 @@ void CPUStack::undoSelectionSlot()
 void CPUStack::modifySlot()
 {
     dsint addr = getInitialSelection();
-    WordEditDialog wEditDialog(this);
+    WordEditDialog editDialog(this);
     dsint value = 0;
     mMemPage->read(&value, addr, sizeof(dsint));
-    wEditDialog.setup(tr("Modify"), value, sizeof(dsint));
-    if(wEditDialog.exec() != QDialog::Accepted)
+    editDialog.setup(tr("Modify"), value, sizeof(dsint));
+    if(editDialog.exec() != QDialog::Accepted)
         return;
-    value = wEditDialog.getVal();
+    value = editDialog.getVal();
     mMemPage->write(&value, addr, sizeof(dsint));
+    GuiUpdateAllViews();
+}
+
+void CPUStack::realignSlot()
+{
+#ifdef _WIN64
+    mCsp &= ~0x7;
+#else //x86
+    mCsp &= ~0x3;
+#endif //_WIN64
+    DbgValSetScalar("csp", mCsp);
     GuiUpdateAllViews();
 }
 
 void CPUStack::freezeStackSlot()
 {
     if(bStackFrozen)
-        DbgCmdExec(QString("setfreezestack 0").toUtf8().constData());
+        DbgCmdExec(QString("setfreezestack 0"));
     else
-        DbgCmdExec(QString("setfreezestack 1").toUtf8().constData());
+        DbgCmdExec(QString("setfreezestack 1"));
 
     bStackFrozen = !bStackFrozen;
 
     updateFreezeStackAction();
+    if(!bStackFrozen)
+        gotoCspSlot();
 }
 
 void CPUStack::dbgStateChangedSlot(DBGSTATE state)
 {
     if(state == initialized)
+    {
         bStackFrozen = false;
+        updateFreezeStackAction();
+    }
+}
 
-    updateFreezeStackAction();
+void CPUStack::copyPtrColumnSlot()
+{
+    const duint wordSize = sizeof(duint);
+    dsint selStart = getSelectionStart();
+    dsint selLen = getSelectionEnd() - selStart + 1;
+    duint wordCount = selLen / wordSize;
+
+    duint* data = new duint[wordCount];
+    mMemPage->read((byte_t*)data, selStart, wordCount * wordSize);
+
+    QString clipboard;
+    for(duint i = 0; i < wordCount; i++)
+    {
+        if(i > 0)
+            clipboard += "\r\n";
+        clipboard += ToPtrString(data[i]);
+    }
+    delete [] data;
+
+    Bridge::CopyToClipboard(clipboard);
+}
+
+void CPUStack::copyCommentsColumnSlot()
+{
+    int commentsColumn = 2;
+    const duint wordSize = sizeof(duint);
+    dsint selStart = getSelectionStart();
+    dsint selLen = getSelectionEnd() - selStart + 1;
+
+    QString clipboard;
+    for(dsint i = 0; i < selLen; i += wordSize)
+    {
+        RichTextPainter::List richText;
+        getColumnRichText(commentsColumn, selStart + i, richText);
+        QString colText;
+        for(auto & r : richText)
+            colText += r.text;
+
+        if(i > 0)
+            clipboard += "\r\n";
+        clipboard += colText;
+    }
+
+    Bridge::CopyToClipboard(clipboard);
+}
+
+
+void CPUStack::setAddressColorSlot()
+{
+    if(!DbgIsDebugging())
+        return;
+    QAction* action = qobject_cast<QAction*>(sender());
+    if(!action)
+        return;
+
+    unsigned int color = action->data().toUInt();
+    setAddressColor(rvaToVa(getSelectionStart()), rvaToVa(getSelectionEnd()), color);
+
+    GuiUpdateAllViews();
+}
+
+void CPUStack::clearAddressColorSlot()
+{
+    if(!DbgIsDebugging())
+        return;
+    clearAddressColor(rvaToVa(getSelectionStart()), rvaToVa(getSelectionEnd()));
+
+    GuiUpdateAllViews();
 }

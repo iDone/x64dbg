@@ -6,11 +6,19 @@
 
 #include "exhandlerinfo.h"
 #include "memory.h"
-#include "disasm_helper.h"
-#include "disasm_fast.h"
-#include "_exports.h"
-#include "module.h"
 #include "thread.h"
+#include "value.h"
+#include "debugger.h"
+
+bool IsVistaOrLater()
+{
+    return BridgeGetNtBuildNumber() >= 6000;
+}
+
+bool Is19042OrLater()
+{
+    return BridgeGetNtBuildNumber() >= 19042;
+}
 
 bool ExHandlerGetInfo(EX_HANDLER_TYPE Type, std::vector<duint> & Entries)
 {
@@ -67,7 +75,7 @@ bool ExHandlerGetSEH(std::vector<duint> & Entries)
         while(addr_ExRegRecord != 0xFFFFFFFF && MAX_DEPTH)
         {
             Entries.push_back(addr_ExRegRecord);
-            if(!MemRead(addr_ExRegRecord , &sehr, sizeof(EXCEPTION_REGISTRATION_RECORD)))
+            if(!MemRead(addr_ExRegRecord, &sehr, sizeof(EXCEPTION_REGISTRATION_RECORD)))
                 break;
             addr_ExRegRecord = (duint)sehr.Next;
             MAX_DEPTH--;
@@ -76,7 +84,6 @@ bool ExHandlerGetSEH(std::vector<duint> & Entries)
     return true;
 }
 
-#pragma pack(8)
 struct VEH_ENTRY_XP
 {
     duint Flink;
@@ -112,7 +119,7 @@ bool ExHandlerGetVEH(std::vector<duint> & Entries)
             if(!MemRead(cur_entry, &entry, sizeof(entry)))
                 return false;
             auto handler = entry.VectoredHandler;
-            MemDecodePointer(&handler, false); //TODO: Windows XP doesn't allow a remote process to query this value
+            MemDecodePointer(&handler, false);
             Entries.push_back(handler);
             if(!MemRead(cur_entry, &cur_entry, sizeof(cur_entry)))
                 return false;
@@ -124,13 +131,13 @@ bool ExHandlerGetVEH(std::vector<duint> & Entries)
     return ExHandlerGetVCH(Entries, true);
 }
 
-#pragma pack(8)
 struct VEH_ENTRY_VISTA
 {
     duint Flink;
     duint Blink;
-    DWORD Count;
-    duint VectoredHandler;
+    duint PtrRefCount;
+    duint VectoredHandler; // unclear when this changed
+    duint VectoredHandler2;
 };
 
 bool ExHandlerGetVCH(std::vector<duint> & Entries, bool GetVEH)
@@ -165,6 +172,9 @@ bool ExHandlerGetVCH(std::vector<duint> & Entries, bool GetVEH)
         if(!MemRead(cur_entry, &entry, sizeof(entry)))
             return false;
         auto handler = entry.VectoredHandler;
+        // At some point Windows updated the structure
+        if(Is19042OrLater())
+            handler = entry.VectoredHandler2;
         if(!MemDecodePointer(&handler, true))
             return false;
         Entries.push_back(handler);
@@ -176,14 +186,9 @@ bool ExHandlerGetVCH(std::vector<duint> & Entries, bool GetVEH)
 
 bool ExHandlerGetUnhandled(std::vector<duint> & Entries)
 {
-    // Try the address for Windows Vista+
     static duint addr_BasepCurrentTopLevelFilter = 0;
 
-#ifdef _WIN64
-    auto symbol = "BasepCurrentTopLevelFilter";
-#else
-    auto symbol = "_BasepCurrentTopLevelFilter";
-#endif
+    auto symbol = ArchValue("_BasepCurrentTopLevelFilter", "BasepCurrentTopLevelFilter");
     if(addr_BasepCurrentTopLevelFilter || valfromstring(symbol, &addr_BasepCurrentTopLevelFilter))
     {
         // Read external pointer
@@ -193,7 +198,7 @@ bool ExHandlerGetUnhandled(std::vector<duint> & Entries)
             return false;
 
         // Decode with remote process cookie
-        if(!MemDecodePointer(&handlerValue, true))
+        if(!MemDecodePointer(&handlerValue, IsVistaOrLater()))
             return false;
 
         Entries.push_back(handlerValue);

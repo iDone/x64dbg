@@ -1,5 +1,4 @@
-#ifndef DISASSEMBLERGRAPHVIEW_H
-#define DISASSEMBLERGRAPHVIEW_H
+#pragma once
 
 #include <QObject>
 #include <QWidget>
@@ -12,14 +11,20 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <queue>
-#include <algorithm>
 #include <QMutex>
 #include "Bridge.h"
-#include "QBeaEngine.h"
-#include "CachedFontMetrics.h"
-#include "MenuBuilder.h"
+#include "RichTextPainter.h"
+#include "QZydis.h"
+#include "ActionHelpers.h"
+#include "VaHistory.h"
 
-class DisassemblerGraphView : public QAbstractScrollArea
+class MenuBuilder;
+class CachedFontMetrics;
+class GotoDialog;
+class XrefBrowseDialog;
+class CommonActions;
+
+class DisassemblerGraphView : public QAbstractScrollArea, public ActionHelper<DisassemblerGraphView>
 {
     Q_OBJECT
 public:
@@ -44,70 +49,68 @@ public:
 
         void addPoint(int row, int col, int index = 0)
         {
-            Point point;
-            point.row = row;
-            point.col = col;
-            point.index = 0;
+            Point point = {row, col, 0};
             this->points.push_back(point);
             if(int(this->points.size()) > 1)
                 this->points[this->points.size() - 2].index = index;
         }
     };
 
-    struct Token
-    {
-        int start; //token[0]
-        int length; //token[1]
-        QString type; //token[2]
-        duint addr; //token[3]
-        QString name; //token[4]
-    };
-
-    struct HighlightToken
-    {
-        QString type; //highlight_token[0]
-        duint addr; //highlight_token[1]
-        QString name; //highlight_token[2]
-
-        bool equalsToken(const Token & token)
-        {
-            return this->type == token.type &&
-                   this->addr == token.addr &&
-                   this->name == token.name;
-        }
-
-        static HighlightToken* fromToken(const Token & token)
-        {
-            //TODO: memory leaks
-            auto result = new HighlightToken();
-            result->type = token.type;
-            result->addr = token.addr;
-            result->name = token.name;
-            return result;
-        }
-    };
-
     struct Text
     {
+        // text to render; some words here may be colored (with highlighting mode)
         std::vector<RichTextPainter::List> lines;
+        // tokens for selection in "Highlighting mode"; one "InstructionToken" per line
+        std::vector<ZydisTokenizer::InstructionToken> lineTokens;
 
         Text() {}
 
-        Text(const QString & text, QColor color)
+        void addLine(const RichTextPainter::List & richText, const ZydisTokenizer::InstructionToken & tokens)
         {
-            RichTextPainter::List richText;
-            RichTextPainter::CustomRichText_t rt;
-            rt.highlight = false;
-            rt.flags = RichTextPainter::FlagColor;
-            rt.text = text;
-            rt.textColor = color;
-            richText.push_back(rt);
             lines.push_back(richText);
+            lineTokens.push_back(tokens);
         }
 
-        Text(const RichTextPainter::List & richText)
+        // Highlight the given token and restore the original colors to the rest of the text
+        void updateHighlighting(const ZydisTokenizer::SingleToken & highlightToken, QColor color, QColor background)
         {
-            lines.push_back(richText);
+            // assumption: the rich text 'lines' includes a 1:1 copy of the original tokens 'lineTokens'
+            for(size_t nLine = 0; nLine < lines.size(); nLine++)
+            {
+                // based on the tokens X offset, find the first token in the rich text (skip RVA prefix)
+                int i = 0, nRtOffset = 0;
+                while(i < lineTokens[nLine].x && nRtOffset < (int)lines[nLine].size())
+                {
+                    i += lines[nLine][nRtOffset].text.length();
+                    nRtOffset++;
+                }
+
+                // check if the rich text covers all the Zydis tokens
+                if(lines[nLine].size() - nRtOffset < lineTokens[nLine].tokens.size())
+                    continue; // normally should not happen
+
+                for(size_t nToken = 0; nToken < lineTokens[nLine].tokens.size(); nToken++)
+                {
+                    auto & rt = lines[nLine][nToken + nRtOffset];
+                    auto & token = lineTokens[nLine].tokens[nToken];
+
+                    bool isEqual = ZydisTokenizer::TokenEquals(&token, &highlightToken);
+                    auto tokenOrigColor = ZydisTokenizer::getTokenColor(token.type);
+                    rt.textColor = isEqual ? color : tokenOrigColor.color;
+                    rt.textBackground = isEqual ? background : tokenOrigColor.backgroundColor;
+                }
+            }
+        }
+
+        static RichTextPainter::CustomRichText_t makeRich(const QString & text, QColor color, QColor background)
+        {
+            RichTextPainter::CustomRichText_t rt;
+            rt.underline = false;
+            rt.text = text;
+            rt.textColor = color;
+            rt.textBackground = background;
+            rt.flags = rt.textBackground.alpha() ? RichTextPainter::FlagAll : RichTextPainter::FlagColor;
+            return rt;
         }
 
         QString ToQString() const
@@ -139,16 +142,8 @@ public:
         duint entry = 0;
         duint true_path = 0;
         duint false_path = 0;
-
-        void print() const
-        {
-            puts("----BLOCK---");
-            printf("header_text: %s\n", header_text.ToQString().toUtf8().constData());
-            puts("exits:");
-            for(auto exit : exits)
-                printf("%X ", exit);
-            puts("\n--ENDBLOCK--");
-        }
+        bool terminal = false;
+        bool indirectcall = false;
     };
 
     struct DisassemblerBlock
@@ -156,11 +151,6 @@ public:
         DisassemblerBlock() {}
         explicit DisassemblerBlock(Block & block)
             : block(block) {}
-
-        void print() const
-        {
-            block.print();
-        }
 
         Block block;
         std::vector<DisassemblerEdge> edges;
@@ -181,7 +171,6 @@ public:
     {
         bool ready;
         duint entry;
-        duint update_id;
         std::vector<Block> blocks;
     };
 
@@ -190,7 +179,6 @@ public:
         duint entry = 0;
         std::unordered_map<duint, Function> functions;
         bool ready = false;
-        duint update_id = 0;
         QString status = "Analyzing...";
 
         bool find_instr(duint addr, duint & func, duint & instr)
@@ -205,21 +193,36 @@ public:
         //dummy class
     };
 
-    DisassemblerGraphView(QWidget* parent = nullptr);
+    enum class LayoutType
+    {
+        Wide,
+        Medium,
+        Narrow,
+    };
+
+    struct ClickPosition
+    {
+        QPoint pos = QPoint(0, 0);
+        bool inBlock = false;
+    };
+
+    DisassemblerGraphView(Architecture* architecture, QWidget* parent = nullptr);
+    ~DisassemblerGraphView();
+    void resetGraph();
     void initFont();
-    void adjustSize(int width, int height);
+    void adjustSize(int viewportWidth, int viewportHeight, QPoint mousePosition = QPoint(0, 0), bool fitToWindow = false);
     void resizeEvent(QResizeEvent* event);
-    duint get_cursor_pos();
+    duint get_cursor_pos() const;
     void set_cursor_pos(duint addr);
     std::tuple<duint, duint> get_selection_range();
     void set_selection_range(std::tuple<duint, duint> range);
     void copy_address();
-    //void analysis_thread_proc();
-    //void closeRequest();
+    void paintNormal(QPainter & p, QRect & viewportRect, int xofs, int yofs);
+    void paintOverview(QPainter & p, QRect & viewportRect, int xofs, int yofs);
     void paintEvent(QPaintEvent* event);
-    bool isMouseEventInBlock(QMouseEvent* event);
-    duint getInstrForMouseEvent(QMouseEvent* event);
-    bool getTokenForMouseEvent(QMouseEvent* event, Token & token);
+    bool isMouseEventInBlock(QMouseEvent* event) const;
+    duint getInstrForMouseEvent(QMouseEvent* event) const;
+    bool getTokenForMouseEvent(QMouseEvent* event, ZydisTokenizer::SingleToken & token) const;
     bool find_instr(duint addr, Instr & instr);
     void mousePressEvent(QMouseEvent* event);
     void mouseMoveEvent(QMouseEvent* event);
@@ -229,31 +232,81 @@ public:
     void adjustGraphLayout(DisassemblerBlock & block, int col, int row);
     void computeGraphLayout(DisassemblerBlock & block);
     void setupContextMenu();
-
+    void keyPressEvent(QKeyEvent* event);
     template<typename T>
     using Matrix = std::vector<std::vector<T>>;
     using EdgesVector = Matrix<std::vector<bool>>;
-    bool isEdgeMarked(EdgesVector & edges, int row, int col, int index);
-    void markEdge(EdgesVector & edges, int row, int col, int index);
+    bool isEdgeMarked(EdgesVector & edges, int row, int col, int index) const;
+    void markEdge(EdgesVector & edges, int row, int col, int index, bool used = true);
     int findHorizEdgeIndex(EdgesVector & edges, int row, int min_col, int max_col);
     int findVertEdgeIndex(EdgesVector & edges, int col, int min_row, int max_row);
     DisassemblerEdge routeEdge(EdgesVector & horiz_edges, EdgesVector & vert_edges, Matrix<bool> & edge_valid, DisassemblerBlock & start, DisassemblerBlock & end, QColor color);
     void renderFunction(Function & func);
-    void show_cur_instr();
+    void show_cur_instr(bool force = false);
     bool navigate(duint addr);
     void fontChanged();
+    void setGraphLayout(LayoutType layout);
+    void paintZoom(QPainter & p, QRect & viewportRect, int xofs, int yofs);
+    void wheelEvent(QWheelEvent* event);
+    void showEvent(QShowEvent* event);
+    void zoomIn(QPoint mousePosition);
+    void zoomOut(QPoint mousePosition);
+    void showContextMenu(QMouseEvent* event);
+    duint zoomActionHelper();
 
-public slots:
-    void updateTimerEvent();
-    void loadGraphSlot(BridgeCFGraphList* graph);
-    void graphAtSlot(duint addr);
-    void updateGraphSlot();
-    void followDisassemblerSlot();
+    VaHistory mHistory;
 
 signals:
-    void showCpu();
+    void selectionChanged(duint parVA);
+    void displayLogWidget();
+    void detachGraph();
+
+public slots:
+    void loadGraphSlot(BridgeCFGraphList* graph, duint addr);
+    void graphAtSlot(duint addr);
+    void updateGraphSlot();
+    void colorsUpdatedSlot();
+    void fontsUpdatedSlot();
+    void shortcutsUpdatedSlot();
+    void toggleOverviewSlot();
+    void toggleSummarySlot();
+    void selectionGetSlot(SELECTIONDATA* selection);
+    void tokenizerConfigUpdatedSlot();
+    void loadCurrentGraphSlot();
+    void disassembleAtSlot(duint va, duint cip);
+    void gotoExpressionSlot();
+    void gotoOriginSlot();
+    void gotoPreviousSlot();
+    void gotoNextSlot();
+    void toggleSyncOriginSlot();
+    void followActionSlot();
+    void followDisassemblySlot();
+    void refreshSlot();
+    void saveImageSlot();
+    void copyImageSlot();
+    void xrefSlot();
+    void mnemonicHelpSlot();
+    void fitToWindowSlot();
+    void zoomToCursorSlot();
+    void getCurrentGraphSlot(BridgeCFGraphList* graphList);
+    void dbgStateChangedSlot(DBGSTATE state);
+    void copyHighlightedTokenTextSlot();
+    void copyHighlightedTokenValueSlot();
+    void enableHighlightingModeSlot();
 
 private:
+    Architecture* mArchitecture = nullptr;
+    bool graphZoomMode;
+    qreal zoomLevel;
+    qreal zoomLevelOld;
+    qreal zoomMinimum;
+    qreal zoomMaximum;
+    qreal zoomOverviewValue;
+    qreal zoomStep;
+    //qreal zoomScrollThreshold;
+    int zoomDirection;
+    int zoomBoost;
+    ClickPosition lastRightClickPosition;
     QString status;
     Analysis analysis;
     duint function;
@@ -271,19 +324,76 @@ private:
     duint cur_instr;
     int scroll_base_x;
     int scroll_base_y;
-    duint update_id;
     bool scroll_mode;
     bool ready;
+    bool viewportReady;
     int* desired_pos;
     std::unordered_map<duint, DisassemblerBlock> blocks;
-    HighlightToken* highlight_token;
     std::vector<int> col_edge_x;
     std::vector<int> row_edge_y;
-    CachedFontMetrics* mFontMetrics;
-    MenuBuilder* mMenuBuilder;
+    CachedFontMetrics* mFontMetrics = nullptr;
+    MenuBuilder* mMenuBuilder = nullptr;
+    CommonActions* mCommonActions = nullptr;
+    QMenu* mPluginMenu = nullptr;
+    bool drawOverview;
+    bool onlySummary;
+    bool syncOrigin = false;
+    int overviewXOfs;
+    int overviewYOfs;
+    qreal overviewScale;
+    duint mCip = 0;
+    bool forceCenter = false;
+    bool mHistoryLock = false; //Don't add a history while going to previous/next
+    LayoutType layoutType;
 
-protected:
-#include "ActionHelpers.h"
+    MenuBuilder* mHighlightMenuBuilder = nullptr;
+    ZydisTokenizer::SingleToken mHighlightToken;
+    bool mHighlightingModeEnabled;
+    bool mPermanentHighlightingMode;
+
+    QAction* mToggleOverview;
+    QAction* mToggleSummary;
+    QAction* mToggleSyncOrigin;
+    QAction* mFitToWindow;
+    QAction* mZoomToCursor;
+
+    QColor disassemblyBackgroundColor;
+    QColor disassemblySelectionColor;
+    QColor disassemblyTracedColor;
+    QColor disassemblyTracedSelectionColor;
+    QColor jmpColor;
+    QColor brtrueColor;
+    QColor brfalseColor;
+    QColor retShadowColor;
+    QColor indirectcallShadowColor;
+    QColor backgroundColor;
+    QColor mAutoCommentColor;
+    QColor mAutoCommentBackgroundColor;
+    QColor mCommentColor;
+    QColor mCommentBackgroundColor;
+    QColor mLabelColor;
+    QColor mLabelBackgroundColor;
+    QColor mAddressColor;
+    QColor mAddressBackgroundColor;
+    QColor mCipColor;
+    QColor mBreakpointColor;
+    QColor mDisabledBreakpointColor;
+    QColor mBookmarkBackgroundColor;
+    QColor graphNodeColor;
+    QColor graphNodeBackgroundColor;
+    QColor graphCurrentShadowColor;
+    QColor mInstructionHighlightColor;
+    QColor mInstructionHighlightBackgroundColor;
+    std::vector<QColor> mAddressColorPresets;
+
+    BridgeCFGraph currentGraph;
+    std::unordered_map<duint, duint> currentBlockMap;
+    QZydis disasm;
+    GotoDialog* mGoto = nullptr;
+    XrefBrowseDialog* mXrefDlg = nullptr;
+
+    void addReferenceAction(QMenu* menu, duint addr, const QString & description);
+    bool getHighlightedTokenValueText(QString & text) const;
+    void paintImage(QPainter* painter);
+    QImage getImage();
 };
-
-#endif // DISASSEMBLERGRAPHVIEW_H

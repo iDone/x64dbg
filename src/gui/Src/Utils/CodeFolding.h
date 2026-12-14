@@ -1,9 +1,7 @@
-#ifndef CODEFOLDING_H
-#define CODEFOLDING_H
-#include "Imports.h"
-#include <map>
-#include <forward_list>
+#pragma once
 
+#include <Imports.h>
+#include <map>
 
 class CodeFoldingHelper
 {
@@ -48,5 +46,3 @@ protected:
     FoldTree* getFirstFoldedTree(duint va);
     duint getFoldedSize(const FoldTree* node) const;
 };
-
-#endif // CODEFOLDING_H

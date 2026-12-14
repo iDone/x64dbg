@@ -5,12 +5,13 @@
 #include "function.h"
 #include "xrefs.h"
 #include "encodemap.h"
+#include "database_cb_batcher.h"
 
 AdvancedAnalysis::AdvancedAnalysis(duint base, duint size, bool dump)
     : Analysis(base, size),
       mDump(dump)
 {
-    mEncMap = new byte[size];
+    mEncMap = new uint8_t[size];
     memset(mEncMap, 0, size);
 }
 
@@ -32,12 +33,15 @@ void AdvancedAnalysis::Analyse()
 
 void AdvancedAnalysis::SetMarkers()
 {
+    DbCallbackBatcher batcher;
+
     if(mDump)
         for(const auto & function : mFunctions)
-            FileHelper::WriteAllText(StringUtils::sprintf("cfgraph_" fhex ".dot", function.entryPoint), function.ToDot());
+            FileHelper::WriteAllText(StringUtils::sprintf("cfgraph_%p.dot", function.entryPoint), function.ToDot());
 
-    byte* buffer = (byte*)EncodeMapGetBuffer(mBase, true);
-    memcpy(buffer, mEncMap, mSize);
+    duint encMapSize;
+    uint8_t* buffer = (uint8_t*)EncodeMapGetBuffer(mBase, &encMapSize, true);
+    memcpy(buffer, mEncMap, encMapSize);
     EncodeMapReleaseBuffer(buffer);
 
     XrefDelRange(mBase, mBase + mSize - 1);
@@ -50,7 +54,7 @@ void AdvancedAnalysis::SetMarkers()
         }
     }
 
-    FunctionClear();
+    FunctionClear(false);
     for(const auto & function : mFunctions)
     {
         duint start = ~0;
@@ -59,8 +63,8 @@ void AdvancedAnalysis::SetMarkers()
         for(const auto & node : function.nodes)
         {
             icount += node.second.icount;
-            start = min(node.second.start, start);
-            end = max(node.second.end, end);
+            start = std::min(node.second.start, start);
+            end = std::max(node.second.end, end);
         }
         if(!FunctionAdd(start, end, false, icount))
         {
@@ -78,13 +82,14 @@ void AdvancedAnalysis::analyzeFunction(duint entryPoint, bool writedata)
     CFGraph graph(entryPoint);
     UintSet visited;
     std::queue<duint> queue;
+    visited.reserve(queue.size());
     mEntryPoints.insert(entryPoint);
     queue.push(graph.entryPoint);
     while(!queue.empty())
     {
         auto start = queue.front();
         queue.pop();
-        if(visited.count(start) || !inRange(start))   //already visited or out of range
+        if(visited.count(start) || !inRange(start)) //already visited or out of range
             continue;
         visited.insert(start);
 
@@ -92,25 +97,40 @@ void AdvancedAnalysis::analyzeFunction(duint entryPoint, bool writedata)
         while(true)
         {
             node.icount++;
-            if(!mCp.Disassemble(node.end, translateAddr(node.end)))
+            if(!mZydis.Disassemble(node.end, translateAddr(node.end)))
             {
                 if(writedata)
-                    mEncMap[node.end - mBase] = (byte)enc_byte;
+                    mEncMap[node.end - mBase] = (uint8_t)enc_byte;
+                // If the next byte would be out of the memory range finish this node
+                if(!inRange(node.end + 1))
+                {
+                    graph.AddNode(node);
+                    break;
+                }
                 node.end++;
                 continue;
             }
+            // If the memory range doesn't fit the entire instruction
+            // mark it as bytes and finish this node
+            if(!inRange(node.end + mZydis.Size() - 1))
+            {
+                duint remainingSize = mBase + mSize - node.end;
+                memset(&mEncMap[node.end - mBase], (uint8_t)enc_byte, remainingSize);
+                graph.AddNode(node);
+                break;
+            }
             if(writedata)
             {
-                mEncMap[node.end - mBase] = (byte)enc_code;
-                for(int i = 1; i < mCp.Size(); i++)
-                    mEncMap[node.end - mBase + i] = (byte)enc_middle;
+                mEncMap[node.end - mBase] = (uint8_t)enc_code;
+                for(size_t i = 1; i < mZydis.Size(); i++)
+                    mEncMap[node.end - mBase + i] = (uint8_t)enc_middle;
             }
-            if(mCp.InGroup(CS_GRP_JUMP) || mCp.IsLoop())   //jump
+            if(mZydis.IsJump() || mZydis.IsLoop()) //jump
             {
                 //set the branch destinations
-                node.brtrue = mCp.BranchDestination();
-                if(mCp.GetId() != X86_INS_JMP)   //unconditional jumps dont have a brfalse
-                    node.brfalse = node.end + mCp.Size();
+                node.brtrue = (duint)mZydis.BranchDestination();
+                if(mZydis.GetId() != ZYDIS_MNEMONIC_JMP) //unconditional jumps dont have a brfalse
+                    node.brfalse = node.end + mZydis.Size();
 
                 //add node to the function graph
                 graph.AddNode(node);
@@ -123,20 +143,26 @@ void AdvancedAnalysis::analyzeFunction(duint entryPoint, bool writedata)
 
                 break;
             }
-            if(mCp.InGroup(CS_GRP_CALL))   //call
+            if(mZydis.IsCall()) //call
             {
                 //TODO: handle no return
-                duint target = mCp.BranchDestination();
+                auto target = (duint)mZydis.BranchDestination();
                 if(inRange(target) && mEntryPoints.find(target) == mEntryPoints.end())
                     mCandidateEPs.insert(target);
             }
-            if(mCp.InGroup(CS_GRP_RET))   //return
+            if(mZydis.IsRet()) //return
             {
                 node.terminal = true;
                 graph.AddNode(node);
                 break;
             }
-            node.end += mCp.Size();
+            // If this instruction finishes the memory range, end the loop for this entry point
+            if(!inRange(node.end + mZydis.Size()))
+            {
+                graph.AddNode(node);
+                break;
+            }
+            node.end += mZydis.Size();
         }
     }
     mFunctions.push_back(graph);
@@ -150,20 +176,20 @@ void AdvancedAnalysis::linearXrefPass()
 
     for(auto addr = mBase; addr < mBase + mSize;)
     {
-        if(!mCp.Disassemble(addr, translateAddr(addr)))
+        if(!mZydis.Disassemble(addr, translateAddr(addr)))
         {
             addr++;
             continue;
         }
-        addr += mCp.Size();
+        addr += mZydis.Size();
 
         XREF xref;
         xref.valid = true;
         xref.addr = 0;
-        xref.from = mCp.Address();
-        for(auto i = 0; i < mCp.OpCount(); i++)
+        xref.from = (duint)mZydis.Address();
+        for(auto i = 0; i < mZydis.OpCount(); i++)
         {
-            duint dest = mCp.ResolveOpValue(i, [](x86_reg)->size_t
+            auto dest = (duint)mZydis.ResolveOpValue(i, [](ZydisRegister) -> uint64_t
             {
                 return 0;
             });
@@ -175,9 +201,9 @@ void AdvancedAnalysis::linearXrefPass()
         }
         if(xref.addr)
         {
-            if(mCp.InGroup(CS_GRP_CALL))
+            if(mZydis.IsCall())
                 xref.type = XREF_CALL;
-            else if(mCp.InGroup(CS_GRP_JUMP))
+            else if(mZydis.IsJump())
                 xref.type = XREF_JMP;
             else
                 xref.type = XREF_DATA;
@@ -196,7 +222,7 @@ void AdvancedAnalysis::linearXrefPass()
         }
     }
 
-    dprintf("%u xrefs found in %ums!\n", mXrefs.size(), GetTickCount() - ticks);
+    dprintf("%d xrefs found in %ums!\n", int(mXrefs.size()), GetTickCount() - ticks);
 }
 
 void AdvancedAnalysis::findInvalidXrefs()
@@ -205,10 +231,10 @@ void AdvancedAnalysis::findInvalidXrefs()
     {
         duint jmps = 0, calls = 0;
         duint addr = vec.first;
-        byte desttype = mEncMap[vec.first - mBase];
+        auto desttype = mEncMap[vec.first - mBase];
         for(auto & xref : vec.second)
         {
-            byte type = mEncMap[xref.from - mBase];
+            auto type = mEncMap[xref.from - mBase];
             if(desttype == enc_code && type != enc_unknown && type != enc_code)
                 xref.valid = false;
             else if(desttype == enc_middle)
@@ -217,21 +243,21 @@ void AdvancedAnalysis::findInvalidXrefs()
     }
 }
 
-bool isFloatInstruction(x86_insn opcode)
+bool isFloatInstruction(ZydisMnemonic opcode)
 {
     switch(opcode)
     {
-    case X86_INS_FLD:
-    case X86_INS_FST:
-    case X86_INS_FSTP:
-    case X86_INS_FADD:
-    case X86_INS_FSUB:
-    case X86_INS_FSUBR:
-    case X86_INS_FMUL:
-    case X86_INS_FDIV:
-    case X86_INS_FDIVR:
-    case X86_INS_FCOM:
-    case X86_INS_FCOMP:
+    case ZYDIS_MNEMONIC_FLD:
+    case ZYDIS_MNEMONIC_FST:
+    case ZYDIS_MNEMONIC_FSTP:
+    case ZYDIS_MNEMONIC_FADD:
+    case ZYDIS_MNEMONIC_FSUB:
+    case ZYDIS_MNEMONIC_FSUBR:
+    case ZYDIS_MNEMONIC_FMUL:
+    case ZYDIS_MNEMONIC_FDIV:
+    case ZYDIS_MNEMONIC_FDIVR:
+    case ZYDIS_MNEMONIC_FCOM:
+    case ZYDIS_MNEMONIC_FCOMP:
 
         return true;
     default:
@@ -247,61 +273,71 @@ void AdvancedAnalysis::writeDataXrefs()
         {
             if(xref.type == XREF_DATA && xref.valid)
             {
-                if(!mCp.Disassemble(xref.from, translateAddr(xref.from)))
+                if(!mZydis.Disassemble(xref.from, translateAddr(xref.from)))
                 {
                     xref.valid = false;
                     continue;
                 }
-                auto opcode = mCp.GetId();
+                auto opcode = mZydis.GetId();
                 bool isfloat = isFloatInstruction(opcode);
-                for(auto i = 0; i < mCp.OpCount(); i++)
+                for(auto i = 0; i < mZydis.OpCount(); i++)
                 {
-                    auto & op = mCp[i];
+                    auto & op = mZydis[i];
                     ENCODETYPE type = enc_unknown;
 
                     //Todo: Analyze op type and set correct type
-                    if(op.type == X86_OP_MEM)
+                    if(op.type == ZYDIS_OPERAND_TYPE_MEMORY)
                     {
-                        duint datasize = op.size;
-                        duint size = datasize;
+                        duint size = op.size / 8;
                         duint offset = xref.addr - mBase;
                         switch(op.size)
                         {
-                        case 1:
+                        case 8:
                             type = enc_byte;
                             break;
-                        case 2:
+                        case 16:
                             type = enc_word;
                             break;
-                        case 4:
+                        case 32:
                             type = isfloat ? enc_real4 : enc_dword;
                             break;
-                        case 6:
+                        case 48:
                             type = enc_fword;
                             break;
-                        case 8:
+                        case 64:
                             type = isfloat ? enc_real8 : enc_qword;
                             break;
-                        case 10:
+                        case 80:
                             type = isfloat ? enc_real10 : enc_tbyte;
                             break;
-                        case 16:
+                        case 128:
                             type = enc_oword;
                             break;
-                        case 32:
+                        case 256:
                             type = enc_ymmword;
                             break;
-                            //case 64: type = enc_zmmword; break;
+                        //case 512: type = enc_zmmword; break;
+                        default:
+                            __debugbreak();
                         }
-                        if(datasize == 1)
+                        if(size == 1)
                         {
-                            memset(mEncMap + offset, (byte)type, size);
+                            mEncMap[offset] = (uint8_t)type;
                         }
                         else
                         {
-                            memset(mEncMap + offset, (byte)enc_middle, size);
-                            for(duint i = offset; i < offset + size; i += datasize)
-                                mEncMap[i] = (byte)type;
+                            // Check if the entire referenced data fits into the memory range
+                            if((offset + size) <= mSize)
+                            {
+                                mEncMap[offset] = (uint8_t)type;
+                                memset(mEncMap + offset + 1, (uint8_t)enc_middle, size - 1);
+                            }
+                            else
+                            {
+                                // If it doesn't fit, mark the remaining places as bytes
+                                duint remainingSize = mSize - offset;
+                                memset(mEncMap + offset, (uint8_t)enc_byte, size);
+                            }
                         }
                     }
                 }
@@ -312,6 +348,7 @@ void AdvancedAnalysis::writeDataXrefs()
 
 void AdvancedAnalysis::findFuzzyEntryPoints()
 {
+    mCandidateEPs.reserve(mFuzzyEPs.size());
     for(const auto & entryPoint : mFuzzyEPs)
     {
         mCandidateEPs.insert(entryPoint);
@@ -360,6 +397,7 @@ void AdvancedAnalysis::analyzeCandidateFunctions(bool writedata)
         pendingEPs.clear();
         if(mCandidateEPs.size() == 0)
             return;
+        pendingEPs.reserve(mCandidateEPs.size());
         for(const auto & entryPoint : mCandidateEPs)
         {
             pendingEPs.insert(entryPoint);

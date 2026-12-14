@@ -1,16 +1,20 @@
 #include "watch.h"
 #include "console.h"
-#include "variable.h"
-#include "value.h"
 #include "threading.h"
 #include "debugger.h"
-#include "symbolinfo.h"
+#include "taskthread.h"
 #include <Windows.h>
 
 std::map<unsigned int, WatchExpr*> watchexpr;
 unsigned int idCounter = 1;
 
-WatchExpr::WatchExpr(const char* name, const char* expression, WATCHVARTYPE type) : expr(expression), varType(type), currValue(0), haveCurrValue(false), watchdogTriggered(false), watchWindow(0)
+WatchExpr::WatchExpr(const char* name, const char* expression, WATCHVARTYPE type) :
+    expr(expression),
+    haveCurrValue(false),
+    varType(type), currValue(0),
+    watchdogTriggered(false),
+    watchWindow(0),
+    watchdogMode(MODE_DISABLED)
 {
     if(!expr.IsValidExpression())
         varType = WATCHVARTYPE::TYPE_INVALID;
@@ -20,7 +24,9 @@ WatchExpr::WatchExpr(const char* name, const char* expression, WATCHVARTYPE type
 duint WatchExpr::getIntValue()
 {
     duint origVal = currValue;
-    if(varType == WATCHVARTYPE::TYPE_UINT || varType == WATCHVARTYPE::TYPE_INT || varType == WATCHVARTYPE::TYPE_ASCII || varType == WATCHVARTYPE::TYPE_UNICODE)
+    if(varType == WATCHVARTYPE::TYPE_UINT || varType == WATCHVARTYPE::TYPE_INT ||
+            varType == WATCHVARTYPE::TYPE_FLOAT ||
+            varType == WATCHVARTYPE::TYPE_ASCII || varType == WATCHVARTYPE::TYPE_UNICODE)
     {
         duint val;
         bool ok = expr.Calculate(val, varType == WATCHVARTYPE::TYPE_INT, false);
@@ -39,7 +45,7 @@ duint WatchExpr::getIntValue()
                     if(currValue != 0)
                     {
                         duint cip = GetContextDataEx(hActiveThread, UE_CIP);
-                        dprintf("Watchdog %s (expression \"%s\") is triggered at " fhex " ! Original value: " fhex ", New value: " fhex "\n", WatchName, getExpr().c_str(), cip, origVal, currValue);
+                        dprintf(QT_TRANSLATE_NOOP("DBG", "Watchdog %s (expression \"%s\") is triggered at %p ! Original value: %p, New value: %p\n"), WatchName, getExpr().c_str(), cip, origVal, currValue);
                         watchdogTriggered = 1;
                     }
                     break;
@@ -47,7 +53,7 @@ duint WatchExpr::getIntValue()
                     if(currValue == 0)
                     {
                         duint cip = GetContextDataEx(hActiveThread, UE_CIP);
-                        dprintf("Watchdog %s (expression \"%s\") is triggered at " fhex " ! Original value: " fhex ", New value: " fhex "\n", WatchName, getExpr().c_str(), cip, origVal, currValue);
+                        dprintf(QT_TRANSLATE_NOOP("DBG", "Watchdog %s (expression \"%s\") is triggered at %p ! Original value: %p, New value: %p\n"), WatchName, getExpr().c_str(), cip, origVal, currValue);
                         watchdogTriggered = 1;
                     }
                     break;
@@ -55,7 +61,7 @@ duint WatchExpr::getIntValue()
                     if(currValue != origVal || !haveCurrValue)
                     {
                         duint cip = GetContextDataEx(hActiveThread, UE_CIP);
-                        dprintf("Watchdog %s (expression \"%s\") is triggered at " fhex " ! Original value: " fhex ", New value: " fhex "\n", WatchName, getExpr().c_str(), cip, origVal, currValue);
+                        dprintf(QT_TRANSLATE_NOOP("DBG", "Watchdog %s (expression \"%s\") is triggered at %p ! Original value: %p, New value: %p\n"), WatchName, getExpr().c_str(), cip, origVal, currValue);
                         watchdogTriggered = 1;
                     }
                     break;
@@ -63,7 +69,7 @@ duint WatchExpr::getIntValue()
                     if(currValue == origVal || !haveCurrValue)
                     {
                         duint cip = GetContextDataEx(hActiveThread, UE_CIP);
-                        dprintf("Watchdog %s (expression \"%s\") is triggered at " fhex " ! Original value: " fhex ", New value: " fhex "\n", WatchName, getExpr().c_str(), cip, origVal, currValue);
+                        dprintf(QT_TRANSLATE_NOOP("DBG", "Watchdog %s (expression \"%s\") is triggered at %p ! Original value: %p, New value: %p\n"), WatchName, getExpr().c_str(), cip, origVal, currValue);
                         watchdogTriggered = 1;
                     }
                     break;
@@ -84,7 +90,7 @@ bool WatchExpr::modifyExpr(const char* expression, WATCHVARTYPE type)
     {
         expr = b;
         varType = type;
-        currValue = 0;
+        this->getIntValue();
         haveCurrValue = false;
         return true;
     }
@@ -97,9 +103,17 @@ void WatchExpr::modifyName(const char* newName)
     strcpy_s(WatchName, newName);
 }
 
+// Update GUI
+
+void GuiUpdateWatchViewAsync()
+{
+    static TaskThread_<decltype(&GuiUpdateWatchView)> task(&GuiUpdateWatchView);
+    task.WakeUp();
+}
+
 // Global functions
 // Clear all watch
-void WatchClear()
+void WatchClear(bool Terminating)
 {
     if(!watchexpr.empty())
     {
@@ -111,11 +125,21 @@ void WatchClear()
 
 unsigned int WatchAddExprUnlocked(const char* expr, WATCHVARTYPE type)
 {
-    unsigned int newid = InterlockedExchangeAdd(&idCounter, 1);
+    unsigned int newid = InterlockedExchangeAdd((volatile long*)&idCounter, 1);
     char DefaultName[MAX_WATCH_NAME_SIZE];
-    sprintf_s(DefaultName, "Watch %u", newid);
-    auto temp = watchexpr.emplace(std::make_pair(newid, new WatchExpr(DefaultName, expr, type)));
-    return temp.second ? newid : 0;
+    sprintf_s(DefaultName, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Watch %u")), newid);
+    WatchExpr* newWatch = new WatchExpr(DefaultName, expr, type);
+    auto temp = watchexpr.emplace(std::make_pair(newid, newWatch));
+    if(temp.second)
+    {
+        newWatch->getIntValue();
+        return newid;
+    }
+    else
+    {
+        delete newWatch;
+        return 0;
+    }
 }
 
 unsigned int WatchAddExpr(const char* expr, WATCHVARTYPE type)
@@ -156,7 +180,7 @@ void WatchModifyName(unsigned int id, const char* newName)
     EXCLUSIVE_ACQUIRE(LockWatch);
     WatchModifyNameUnlocked(id, newName);
     EXCLUSIVE_RELEASE();
-    GuiUpdateWatchView();
+    GuiUpdateWatchViewAsync();
 }
 
 void WatchDelete(unsigned int id)
@@ -168,7 +192,7 @@ void WatchDelete(unsigned int id)
         delete x->second;
         watchexpr.erase(x);
         EXCLUSIVE_RELEASE();
-        GuiUpdateWatchView();
+        GuiUpdateWatchViewAsync();
     }
 }
 
@@ -184,7 +208,7 @@ void WatchSetWatchdogMode(unsigned int id, WATCHDOGMODE mode)
     EXCLUSIVE_ACQUIRE(LockWatch);
     WatchSetWatchdogModeUnlocked(id, mode);
     EXCLUSIVE_RELEASE();
-    GuiUpdateWatchView();
+    GuiUpdateWatchViewAsync();
 }
 
 WATCHDOGMODE WatchGetWatchdogEnabled(unsigned int id)
@@ -217,6 +241,21 @@ WATCHVARTYPE WatchGetType(unsigned int id)
         return WATCHVARTYPE::TYPE_INVALID;
 }
 
+void WatchSetTypeUnlocked(unsigned int id, WATCHVARTYPE type)
+{
+    auto obj = watchexpr.find(id);
+    if(obj != watchexpr.end())
+        obj->second->setType(type);
+}
+
+void WatchSetType(unsigned int id, WATCHVARTYPE type)
+{
+    EXCLUSIVE_ACQUIRE(LockWatch);
+    WatchSetTypeUnlocked(id, type);
+    EXCLUSIVE_RELEASE();
+    GuiUpdateWatchViewAsync();
+}
+
 unsigned int WatchGetWindow(unsigned int id)
 {
     SHARED_ACQUIRE(LockWatch);
@@ -244,7 +283,7 @@ void WatchSetWindow(unsigned int id, unsigned int window)
     if(obj != watchexpr.end())
         obj->second->watchWindow = window;
     EXCLUSIVE_RELEASE();
-    GuiUpdateWatchView();
+    GuiUpdateWatchViewAsync();
 }
 
 std::vector<WATCHINFO> WatchGetList()
@@ -329,14 +368,18 @@ void WatchCacheSave(JSON root)
         }
         json_array_append_new(watchroot, watchitem);
     }
-    json_object_set_new(root, "Watch", watchroot);
+    if(json_array_size(watchroot))
+        json_object_set(root, "watch", watchroot);
+
+    json_decref(watchroot);
 }
 
 void WatchCacheLoad(JSON root)
 {
-    WatchClear();
     EXCLUSIVE_ACQUIRE(LockWatch);
-    JSON watchroot = json_object_get(root, "Watch");
+    JSON watchroot = json_object_get(root, "watch");
+    if(!watchroot)
+        watchroot = json_object_get(root, "Watch");
     unsigned int i;
     JSON val;
     if(!watchroot)
@@ -387,167 +430,4 @@ void WatchCacheLoad(JSON root)
         WatchSetWatchdogModeUnlocked(id, watchdog_mode);
     }
     WatchInitIdCounter(); // Initialize id counter so that it begin with a unused value
-}
-
-CMDRESULT cbWatchdog(int argc, char* argv[])
-{
-    EXCLUSIVE_ACQUIRE(LockWatch);
-    bool watchdogTriggered = false;
-    for(auto j = watchexpr.begin(); j != watchexpr.end(); j++)
-    {
-        std::pair<unsigned int, WatchExpr*> i = *j;
-        i.second->watchdogTriggered = false;
-        duint intVal = i.second->getIntValue();
-        watchdogTriggered |= i.second->watchdogTriggered;
-    }
-    EXCLUSIVE_RELEASE();
-    if(watchdogTriggered)
-        GuiUpdateWatchView();
-    varset("$result", watchdogTriggered ? 1 : 0, false);
-    if(watchdogTriggered)
-        varset("$breakcondition", 1, false);
-    return STATUS_CONTINUE;
-}
-
-CMDRESULT cbAddWatch(int argc, char* argv[])
-{
-    if(argc < 2)
-    {
-        dputs("No enough arguments for addwatch\n");
-        return STATUS_ERROR;
-    }
-    WATCHVARTYPE newtype = WATCHVARTYPE::TYPE_UINT;
-    if(argc > 2)
-    {
-        if(_stricmp(argv[2], "uint") == 0)
-            newtype = WATCHVARTYPE::TYPE_UINT;
-        else if(_stricmp(argv[2], "int") == 0)
-            newtype = WATCHVARTYPE::TYPE_INT;
-        else if(_stricmp(argv[2], "float") == 0)
-            newtype = WATCHVARTYPE::TYPE_FLOAT;
-        else if(_stricmp(argv[2], "ascii") == 0)
-            newtype = WATCHVARTYPE::TYPE_ASCII;
-        else if(_stricmp(argv[2], "unicode") == 0)
-            newtype = WATCHVARTYPE::TYPE_UNICODE;
-    }
-    unsigned int newid = WatchAddExpr(argv[1], newtype);
-    varset("$result", newid, false);
-    return STATUS_CONTINUE;
-}
-
-CMDRESULT cbDelWatch(int argc, char* argv[])
-{
-    if(argc < 2)
-    {
-        dputs("No enough arguments for delwatch\n");
-        return STATUS_ERROR;
-    }
-    duint id;
-    bool ok = valfromstring(argv[1], &id);
-    if(!ok)
-    {
-        dputs("Error expression in argument 1.\n");
-        return STATUS_ERROR;
-    }
-    WatchDelete((unsigned int)id);
-    return STATUS_CONTINUE;
-}
-
-CMDRESULT cbSetWatchName(int argc, char* argv[])
-{
-    if(argc < 3)
-    {
-        dputs("No enough arguments for SetWatchName");
-        return STATUS_ERROR;
-    }
-    duint id;
-    bool ok = valfromstring(argv[1], &id);
-    if(ok)
-    {
-        WatchModifyName((unsigned int)id, argv[2]);
-        return STATUS_CONTINUE;
-    }
-    else
-    {
-        dputs("Error expression in argument 1.\n");
-        return STATUS_ERROR;
-    }
-}
-
-CMDRESULT cbSetWatchExpression(int argc, char* argv[])
-{
-    if(argc < 3)
-    {
-        dputs("No enough arguments for SetWatchExpression");
-        return STATUS_ERROR;
-    }
-    duint id;
-    bool ok = valfromstring(argv[1], &id);
-    if(ok)
-    {
-        WATCHVARTYPE varType;
-        if(argc > 3)
-        {
-            if(_stricmp(argv[3], "uint") == 0)
-                varType = WATCHVARTYPE::TYPE_UINT;
-            else if(_stricmp(argv[3], "int") == 0)
-                varType = WATCHVARTYPE::TYPE_INT;
-            else if(_stricmp(argv[3], "float") == 0)
-                varType = WATCHVARTYPE::TYPE_FLOAT;
-            else if(_stricmp(argv[3], "ascii") == 0)
-                varType = WATCHVARTYPE::TYPE_ASCII;
-            else if(_stricmp(argv[3], "unicode") == 0)
-                varType = WATCHVARTYPE::TYPE_UNICODE;
-            else
-                varType = WATCHVARTYPE::TYPE_UINT;
-        }
-        else
-            varType = WATCHVARTYPE::TYPE_UINT;
-        WatchModifyExpr((unsigned int)id, argv[2], varType);
-        return STATUS_CONTINUE;
-    }
-    else
-    {
-        dputs("Error expression in argument 1.\n");
-        return STATUS_ERROR;
-    }
-}
-
-CMDRESULT cbSetWatchdog(int argc, char* argv[])
-{
-    if(argc < 2)
-    {
-        dputs("No enough arguments for delwatch\n");
-        return STATUS_ERROR;
-    }
-    duint id;
-    bool ok = valfromstring(argv[1], &id);
-    if(!ok)
-    {
-        dputs("Error expression in argument 1.\n");
-        return STATUS_ERROR;
-    }
-    WATCHDOGMODE mode;
-    if(argc > 2)
-    {
-        if(_stricmp(argv[2], "disabled") == 0)
-            mode = WATCHDOGMODE::MODE_DISABLED;
-        else if(_stricmp(argv[2], "changed") == 0)
-            mode = WATCHDOGMODE::MODE_CHANGED;
-        else if(_stricmp(argv[2], "unchanged") == 0)
-            mode = WATCHDOGMODE::MODE_UNCHANGED;
-        else if(_stricmp(argv[2], "istrue") == 0)
-            mode = WATCHDOGMODE::MODE_ISTRUE;
-        else if(_stricmp(argv[2], "isfalse") == 0)
-            mode = WATCHDOGMODE::MODE_ISFALSE;
-        else
-        {
-            dputs("Unknown watchdog mode.\n");
-            return STATUS_ERROR;
-        }
-    }
-    else
-        mode = (WatchGetWatchdogEnabled((unsigned int)id) == WATCHDOGMODE::MODE_DISABLED) ? WATCHDOGMODE::MODE_CHANGED : WATCHDOGMODE::MODE_DISABLED;
-    WatchSetWatchdogMode((unsigned int)id, mode);
-    return STATUS_CONTINUE;
 }

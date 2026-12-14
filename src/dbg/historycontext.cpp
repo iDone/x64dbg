@@ -3,10 +3,33 @@
 #include "memory.h"
 #include "console.h"
 #include "watch.h"
-#include "_exports.h"
+#include "threading.h"
+#include "cmd-watch-control.h"
+#include "debugger.h"
+#include <deque>
 
-duint HistoryMaxCount = 4096;
-std::deque<HistoryContext> history;
+/**
+ * @brief The class used to hold history context.
+**/
+class HistoryContext
+{
+public:
+    HistoryContext();
+    void restore();
+
+protected:
+    TITAN_ENGINE_CONTEXT_t registers = {};
+    struct ChangedData
+    {
+        duint addr;
+        char oldvalue[32];
+    };
+    std::vector<ChangedData> ChangedLocation;
+    bool invalid;
+};
+
+static const duint HistoryMaxCount = 4096;
+static std::deque<HistoryContext> history;
 
 //This will capture the current instruction
 HistoryContext::HistoryContext()
@@ -53,44 +76,44 @@ void HistoryContext::restore()
         for(auto & i : ChangedLocation)
             MemWrite(i.addr, i.oldvalue, sizeof(duint));
         SetFullContextDataEx(hActiveThread, &registers);
-        cbWatchdog(0, nullptr);
+        cbCheckWatchdog(0, nullptr);
         DebugUpdateGui(GetContextDataEx(hActiveThread, UE_CIP), true);
     }
     else
     {
         HistoryClear();
-        dputs("Cannot restore last instruction.");
+        dputs(QT_TRANSLATE_NOOP("DBG", "Cannot restore last instruction."));
     }
 }
 
-HistoryContext::~HistoryContext()
+void HistoryRecord()
 {
-}
-
-void HistoryAdd()
-{
+    EXCLUSIVE_ACQUIRE(LockHistory);
     if(history.size() > HistoryMaxCount)
         history.pop_front();
-    history.emplace_back();
+    history.emplace_back(); // the constructor records the context
 }
 
 void HistoryRestore()
 {
+    EXCLUSIVE_ACQUIRE(LockHistory);
     if(!history.empty())
     {
         history.back().restore();
         history.pop_back();
     }
     else
-        dputs("History record is empty");
+        dputs(QT_TRANSLATE_NOOP("DBG", "History record is empty"));
 }
 
 bool HistoryIsEmpty()
 {
+    SHARED_ACQUIRE(LockHistory);
     return history.empty();
 }
 
 void HistoryClear()
 {
+    EXCLUSIVE_ACQUIRE(LockHistory);
     history.clear();
 }

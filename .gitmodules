@@ -1,6 +1,13 @@
-[submodule "src/capstone_wrapper"]
-	path = src/capstone_wrapper
-	url = https://github.com/x64dbg/capstone_wrapper.git
-[submodule "src/gui/Translations"]
-	path = src/gui/Translations
-	url = https://github.com/x64dbg/Translations.git
+[submodule "src/dbg/btparser"]
+	path = src/dbg/btparser
+	url = ../../x64dbg/btparser
+[submodule "deps"]
+	path = deps
+	url = ../../x64dbg/deps
+	shallow = true
+[submodule "src/third_party/TitanEngine"]
+	path = src/third_party/TitanEngine
+	url = ../../x64dbg/TitanEngine
+[submodule "src/third_party/GleeBug"]
+	path = src/third_party/GleeBug
+	url = ../../x64dbg/GleeBug

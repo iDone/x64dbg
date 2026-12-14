@@ -1,14 +1,19 @@
 #include "TraceRecord.h"
-#include "capstone_wrapper.h"
 #include "module.h"
 #include "memory.h"
 #include "threading.h"
-#include "console.h"
-#include <algorithm>
+#include "thread.h"
+#include "disasm_helper.h"
+#include "disasm_fast.h"
+#include "plugin_loader.h"
+#include "stringformat.h"
+#include "value.h"
+
+#define MAX_INSTRUCTIONS_TRACED_FULL_REG_DUMP 512
 
 TraceRecordManager TraceRecord;
 
-TraceRecordManager::TraceRecordManager() : instructionCounter(0)
+TraceRecordManager::TraceRecordManager()
 {
     ModuleNames.emplace_back("");
 }
@@ -21,7 +26,7 @@ TraceRecordManager::~TraceRecordManager()
 void TraceRecordManager::clear()
 {
     EXCLUSIVE_ACQUIRE(LockTraceRecord);
-    for(auto i = TraceRecord.begin(); i != TraceRecord.end(); i++)
+    for(auto i = TraceRecord.begin(); i != TraceRecord.end(); ++i)
         efree(i->second.rawPtr, "TraceRecordManager");
     TraceRecord.clear();
     ModuleNames.clear();
@@ -63,9 +68,12 @@ bool TraceRecordManager::setTraceRecordType(duint pageAddress, TraceRecordType t
                 newPage.moduleIndex = getModuleIndex(std::string(modName));
             }
             else
+            {
+                newPage.rva = pageAddress;
                 newPage.moduleIndex = ~0;
+            }
 
-            auto inserted = TraceRecord.insert(std::make_pair(ModHashFromAddr(pageAddress), newPage));
+            auto inserted = TraceRecord.emplace(ModHashFromAddr(pageAddress), newPage);
             if(inserted.second == false) // we failed to insert new page into the map
             {
                 efree(newPage.rawPtr);
@@ -194,6 +202,256 @@ void TraceRecordManager::TraceExecute(duint address, duint size)
     }
 }
 
+//See https://www.felixcloutier.com/x86/FXSAVE.html, max 512 bytes
+#define memoryContentSize 512
+
+static void HandleZydisOperand(const Zydis & zydis, int opindex, DISASM_ARGTYPE* argType, duint* value, unsigned char memoryContent[memoryContentSize], unsigned char* memorySize)
+{
+    *value = (duint)zydis.ResolveOpValue(opindex, [&zydis](ZydisRegister reg) -> uint64_t
+    {
+        auto regName = zydis.RegName(reg);
+        return regName ? getregister(nullptr, regName) : 0; //TODO: temporary needs enums + caching
+    });
+    const auto & op = zydis[opindex];
+    switch(op.type)
+    {
+    case ZYDIS_OPERAND_TYPE_REGISTER:
+        *argType = arg_normal;
+        break;
+
+    case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+        *argType = arg_normal;
+        break;
+
+    case ZYDIS_OPERAND_TYPE_POINTER:
+        *argType = arg_normal;
+        break;
+
+    case ZYDIS_OPERAND_TYPE_MEMORY:
+    {
+        *argType = arg_memory;
+        const auto & mem = op.mem;
+        if(mem.segment == ArchValue(ZYDIS_REGISTER_FS, ZYDIS_REGISTER_GS))
+        {
+            *value += ThreadGetLocalBase(GetDebugData()->dwThreadId);
+        }
+        *memorySize = op.size / 8;
+        if(op.size / 8 <= memoryContentSize && DbgMemIsValidReadPtr(*value))
+        {
+            MemRead(*value, memoryContent, std::max(op.size / 8, (int)sizeof(duint)));
+        }
+    }
+    break;
+
+    default:
+        __debugbreak();
+    }
+}
+
+void TraceRecordManager::TraceExecuteRecord(const Zydis & newInstruction)
+{
+    if(!isTraceRecordingEnabled())
+        return;
+    unsigned char WriteBuffer[3072];
+    unsigned char* WriteBufferPtr = WriteBuffer;
+    //Get current data
+    REGDUMPWORD newContext;
+    //DISASM_INSTR newInstruction;
+    DWORD newThreadId;
+    const size_t memoryArrayCount = 32;
+    duint newMemory[memoryArrayCount];
+    duint newMemoryAddress[memoryArrayCount];
+    duint oldMemory[memoryArrayCount];
+    unsigned char newMemoryArrayCount = 0;
+    DbgGetRegDumpEx((REGDUMP_AVX512*)&newContext.registers, sizeof(REGDUMP)); //TODO: Migrate
+    newThreadId = GetDebugData()->dwThreadId;
+    // Don't try to resolve memory values for invalid/lea/nop instructions
+    if(newInstruction.Success() && !newInstruction.IsNop() && newInstruction.GetId() != ZYDIS_MNEMONIC_LEA)
+    {
+        // This can happen when trace execute instruction is used, we need to fix that or something would go wrong with the GUI.
+        newContext.registers.regcontext.cip = (duint)newInstruction.Address();
+        DISASM_ARGTYPE argType;
+        duint value;
+        unsigned char memoryContent[memoryContentSize];
+        unsigned char memorySize;
+        for(int i = 0; i < newInstruction.TotalOpCount(); i++)
+        {
+            memset(memoryContent, 0, sizeof(memoryContent));
+            HandleZydisOperand(newInstruction, i, &argType, &value, memoryContent, &memorySize);
+            // check for overflow of the memory buffer
+            if(newMemoryArrayCount * sizeof(duint) + memorySize > memoryArrayCount * sizeof(duint))
+                continue;
+            // TODO: Support memory value of ??? for invalid memory access
+            if(argType == arg_memory)
+            {
+                if(memorySize <= sizeof(duint))
+                {
+                    memcpy(&newMemory[newMemoryArrayCount], memoryContent, sizeof(duint));
+                    newMemoryAddress[newMemoryArrayCount] = value;
+                    newMemoryArrayCount++;
+                }
+                else
+                    for(unsigned char index = 0; index < memorySize / sizeof(duint) + ((memorySize % sizeof(duint)) > 0 ? 1 : 0); index++)
+                    {
+                        memcpy(&newMemory[newMemoryArrayCount], memoryContent + sizeof(duint) * index, sizeof(duint));
+                        newMemoryAddress[newMemoryArrayCount] = value + sizeof(duint) * index;
+                        newMemoryArrayCount++;
+                    }
+            }
+        }
+        if(newInstruction.GetId() == ZYDIS_MNEMONIC_PUSH || newInstruction.GetId() == ZYDIS_MNEMONIC_PUSHF || newInstruction.GetId() == ZYDIS_MNEMONIC_PUSHFD
+                || newInstruction.GetId() == ZYDIS_MNEMONIC_PUSHFQ || newInstruction.GetId() == ZYDIS_MNEMONIC_CALL //TODO: far call accesses 2 stack entries
+          )
+        {
+            // Discussion: https://github.com/zyantific/zydis/issues/510
+            if(newMemoryArrayCount < memoryArrayCount)
+            {
+                auto stackAddress = newContext.registers.regcontext.csp - sizeof(duint);
+                newMemory[newMemoryArrayCount] = 0;
+                MemRead(stackAddress, &newMemory[newMemoryArrayCount], sizeof(duint));
+                newMemoryAddress[newMemoryArrayCount] = stackAddress;
+                newMemoryArrayCount++;
+            }
+        }
+        //TODO: PUSHAD
+        assert(newMemoryArrayCount <= memoryArrayCount);
+    }
+    if(rtPrevInstAvailable)
+    {
+        for(unsigned char i = 0; i < rtOldMemoryArrayCount; i++)
+        {
+            MemRead(rtOldMemoryAddress[i], oldMemory + i, sizeof(duint));
+        }
+        //Delta compress registers
+        //Data layout is Structure of Arrays to gather the same type of data in continuous memory to improve RLE compression performance.
+        //1byte:block type,1byte:reg changed count,1byte:memory accessed count,1byte:flags,4byte/none:threadid,string:opcode,1byte[]:position,ptrbyte[]:regvalue,1byte[]:flags,ptrbyte[]:address,ptrbyte[]:oldmem,ptrbyte[]:newmem
+
+        //Always record state of LAST INSTRUCTION! (NOT current instruction)
+        unsigned char changed = 0;
+        for(unsigned char i = 0; i < _countof(rtOldContext.regword); i++)
+        {
+            //rtRecordedInstructions - 1 hack: always record full registers dump at first instruction (recorded at 2nd instruction execution time)
+            //prints ASCII table in run trace at first instruction :)
+            if(rtOldContext.regword[i] != newContext.regword[i] || rtOldContextChanged[i] || ((rtRecordedInstructions - 1) % MAX_INSTRUCTIONS_TRACED_FULL_REG_DUMP == 0))
+                changed++;
+        }
+        const bool writeThreadId = newThreadId != rtOldThreadId
+                                   || rtNeedThreadId
+                                   || ((rtRecordedInstructions - 1) % MAX_INSTRUCTIONS_TRACED_FULL_REG_DUMP == 0);
+        unsigned char blockFlags = writeThreadId ? 0x80 : 0;
+        blockFlags |= rtOldOpcodeSize;
+
+        unsigned char blockType = 0;
+        WriteBufferPtr[0] = blockType; //1byte: block type
+        WriteBufferPtr[1] = changed; //1byte: registers changed
+        WriteBufferPtr[2] = rtOldMemoryArrayCount; //1byte: memory accesses count
+        WriteBufferPtr[3] = blockFlags; //1byte: flags and opcode size
+        WriteBufferPtr += 4;
+        if(writeThreadId)
+        {
+            memcpy(WriteBufferPtr, &rtOldThreadId, sizeof(rtOldThreadId));
+            WriteBufferPtr += sizeof(rtOldThreadId);
+            rtNeedThreadId = (newThreadId != rtOldThreadId);
+        }
+        memcpy(WriteBufferPtr, rtOldOpcode, rtOldOpcodeSize);
+        WriteBufferPtr += rtOldOpcodeSize;
+        int lastChangedPosition = -1; //-1
+        for(int i = 0; i < _countof(rtOldContext.regword); i++) //1byte: position
+        {
+            if(rtOldContext.regword[i] != newContext.regword[i] || rtOldContextChanged[i] || ((rtRecordedInstructions - 1) % MAX_INSTRUCTIONS_TRACED_FULL_REG_DUMP == 0))
+            {
+                WriteBufferPtr[0] = (unsigned char)(i - lastChangedPosition - 1);
+                WriteBufferPtr++;
+                lastChangedPosition = i;
+            }
+        }
+        for(unsigned char i = 0; i < _countof(rtOldContext.regword); i++) //ptrbyte: newvalue
+        {
+            if(rtOldContext.regword[i] != newContext.regword[i] || rtOldContextChanged[i] || ((rtRecordedInstructions - 1) % MAX_INSTRUCTIONS_TRACED_FULL_REG_DUMP == 0))
+            {
+                memcpy(WriteBufferPtr, &rtOldContext.regword[i], sizeof(duint));
+                WriteBufferPtr += sizeof(duint);
+            }
+            rtOldContextChanged[i] = (rtOldContext.regword[i] != newContext.regword[i]);
+        }
+        for(unsigned char i = 0; i < rtOldMemoryArrayCount; i++) //1byte: flags
+        {
+            unsigned char memoryOperandFlags = 0;
+            if(rtOldMemory[i] == oldMemory[i]) //bit 0: memory is unchanged, no new memory is saved
+                memoryOperandFlags |= 1;
+            //proposed flags: is memory valid, is memory zero
+            WriteBufferPtr[0] = memoryOperandFlags;
+            WriteBufferPtr += 1;
+        }
+        for(unsigned char i = 0; i < rtOldMemoryArrayCount; i++) //ptrbyte: address
+        {
+            memcpy(WriteBufferPtr, &rtOldMemoryAddress[i], sizeof(duint));
+            WriteBufferPtr += sizeof(duint);
+        }
+        for(unsigned char i = 0; i < rtOldMemoryArrayCount; i++) //ptrbyte: old content
+        {
+            memcpy(WriteBufferPtr, &rtOldMemory[i], sizeof(duint));
+            WriteBufferPtr += sizeof(duint);
+        }
+        for(unsigned char i = 0; i < rtOldMemoryArrayCount; i++) //ptrbyte: new content
+        {
+            if(rtOldMemory[i] != oldMemory[i])
+            {
+                memcpy(WriteBufferPtr, &oldMemory[i], sizeof(duint));
+                WriteBufferPtr += sizeof(duint);
+            }
+        }
+    }
+    //Switch context buffers
+    rtOldThreadId = newThreadId;
+    rtOldContext = newContext;
+    rtOldMemoryArrayCount = newMemoryArrayCount;
+    memcpy(rtOldMemory, newMemory, sizeof(newMemory));
+    memcpy(rtOldMemoryAddress, newMemoryAddress, sizeof(newMemoryAddress));
+    memset(rtOldOpcode, 0, 16);
+    rtOldOpcodeSize = newInstruction.Size() & 0x0F;
+    MemRead(newContext.registers.regcontext.cip, rtOldOpcode, rtOldOpcodeSize);
+    //Write to file
+    if(rtPrevInstAvailable)
+    {
+        if(WriteBufferPtr - WriteBuffer <= sizeof(WriteBuffer))
+        {
+            DWORD written;
+            WriteFile(rtFile, WriteBuffer, (DWORD)(WriteBufferPtr - WriteBuffer), &written, NULL);
+            if(written < DWORD(WriteBufferPtr - WriteBuffer)) //Disk full?
+            {
+                CloseHandle(rtFile);
+                String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+                dprintf(QT_TRANSLATE_NOOP("DBG", "Trace recording has stopped unexpectedly because WriteFile() failed. GetLastError() = %s.\n"), error.c_str());
+                rtEnabled = false;
+            }
+        }
+        else
+            __debugbreak(); // Buffer overrun?
+    }
+    rtPrevInstAvailable = true;
+    rtRecordedInstructions++;
+
+    dbgtracebrowserneedsupdate();
+}
+
+void TraceRecordManager::FlushTraceExecuteRecord()
+{
+    if(!rtEnabled || !rtPrevInstAvailable)
+        return;
+
+    // Trace records are written one instruction late, because the writer needs
+    // the next debug context to compute register and memory changes. When an
+    // exception stops execution there may be no next instruction, so finalize
+    // the pending instruction with the current exception context.
+    Zydis nextInstruction;
+    TraceExecuteRecord(nextInstruction);
+    rtPrevInstAvailable = false;
+    rtNeedThreadId = true;
+    for(size_t i = 0; i < _countof(rtOldContextChanged); i++)
+        rtOldContextChanged[i] = true;
+}
+
 unsigned int TraceRecordManager::getHitCount(duint address)
 {
     SHARED_ACQUIRE(LockTraceRecord);
@@ -225,7 +483,7 @@ TraceRecordManager::TraceRecordByteType TraceRecordManager::getByteType(duint ad
     duint base = address & ~((duint)4096 - 1);
     auto pageInfoIterator = TraceRecord.find(ModHashFromAddr(base));
     if(pageInfoIterator == TraceRecord.end())
-        return TraceRecordByteType::InstructionHeading;
+        return TraceRecordByteType::Unknown;
     else
     {
         TraceRecordPage pageInfo = pageInfoIterator->second;
@@ -234,18 +492,127 @@ TraceRecordManager::TraceRecordByteType TraceRecordManager::getByteType(duint ad
         {
         case TraceRecordType::TraceRecordBitExec:
         default:
-            return TraceRecordByteType::InstructionHeading;
+            // bit type don't store byte type
+            return TraceRecordByteType::Unknown;
         case TraceRecordType::TraceRecordByteWithExecTypeAndCounter:
-            return (TraceRecordByteType)((((char*)pageInfo.rawPtr)[offset] & 0xC0) >> 6);
+            if((((char*)pageInfo.rawPtr)[offset] & 0x3F) != 0)
+                return (TraceRecordByteType)((((char*)pageInfo.rawPtr)[offset] & 0xC0) >> 6);
+            else
+                return TraceRecordByteType::Unknown;
         case TraceRecordType::TraceRecordWordWithExecTypeAndCounter:
-            return (TraceRecordByteType)((((short*)pageInfo.rawPtr)[offset] & 0xC000) >> 14);
+            if((((short*)pageInfo.rawPtr)[offset] & 0x3FFF) != 0)
+                return (TraceRecordByteType)((((short*)pageInfo.rawPtr)[offset] & 0xC000) >> 14);
+            else
+                return TraceRecordByteType::Unknown;
         }
     }
 }
 
 void TraceRecordManager::increaseInstructionCounter()
 {
-    InterlockedIncrement(&instructionCounter);
+    InterlockedIncrement((volatile long*)&instructionCounter);
+}
+
+bool TraceRecordManager::enableTraceRecording(bool enabled, const char* fileName)
+{
+    if(enabled)
+    {
+        if(rtEnabled)
+            enableTraceRecording(false, NULL); //re-enable run trace
+        if(!DbgIsDebugging())
+            return false;
+        rtFile = CreateFileW(StringUtils::Utf8ToUtf16(fileName).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if(rtFile != INVALID_HANDLE_VALUE)
+        {
+            LARGE_INTEGER size;
+            if(GetFileSizeEx(rtFile, &size))
+            {
+                if(size.QuadPart != 0)
+                {
+                    SetFilePointer(rtFile, 0, 0, FILE_END);
+                }
+                else //file is empty, write some file header
+                {
+                    //TRAC, SIZE, JSON header
+                    json_t* root = json_object();
+                    json_object_set_new(root, "ver", json_integer(1));
+                    json_object_set_new(root, "arch", json_string(ArchValue("x86", "x64")));
+                    json_object_set_new(root, "hashAlgorithm", json_string("murmurhash"));
+                    json_object_set_new(root, "hash", json_hex(dbgfunctionsget()->DbGetHash()));
+                    json_object_set_new(root, "compression", json_string(""));
+                    char path[MAX_PATH];
+                    ModPathFromAddr(dbgdebuggedbase(), path, MAX_PATH);
+                    json_object_set_new(root, "path", json_string(path));
+                    char* headerinfo;
+                    headerinfo = json_dumps(root, JSON_COMPACT);
+                    size_t headerinfosize = strlen(headerinfo);
+                    LARGE_INTEGER header;
+                    DWORD written;
+                    uint8_t TRAC[4] = { 'T', 'R', 'A', 'C' };
+                    memcpy(&header.LowPart, TRAC, sizeof(TRAC));
+                    header.HighPart = (LONG)headerinfosize;
+                    WriteFile(rtFile, &header, 8, &written, nullptr);
+                    if(written < 8) //read-only?
+                    {
+                        CloseHandle(rtFile);
+                        json_free(headerinfo);
+                        json_decref(root);
+                        dputs(QT_TRANSLATE_NOOP("DBG", "Trace recording failed to start because the file header cannot be written."));
+                        return false;
+                    }
+                    WriteFile(rtFile, headerinfo, (DWORD)headerinfosize, &written, nullptr);
+                    json_free(headerinfo);
+                    json_decref(root);
+                    if(written < headerinfosize) //disk-full?
+                    {
+                        CloseHandle(rtFile);
+                        dputs(QT_TRANSLATE_NOOP("DBG", "Trace recording failed to start because the file header cannot be written."));
+                        return false;
+                    }
+                }
+            }
+            rtPrevInstAvailable = false;
+            rtEnabled = true;
+            rtRecordedInstructions = 0;
+            rtNeedThreadId = true;
+            for(size_t i = 0; i < _countof(rtOldContextChanged); i++)
+                rtOldContextChanged[i] = true;
+            dprintf(QT_TRANSLATE_NOOP("DBG", "Started trace recording to file: %s\n"), fileName);
+            PLUG_CB_STARTTRACE startTraceInfo{};
+            startTraceInfo.traceFilePath = fileName;
+            plugincbcall(CB_STARTTRACE, &startTraceInfo);
+            Zydis zydis;
+            unsigned char instr[MAX_DISASM_BUFFER];
+            auto cip = GetContextDataEx(hActiveThread, UE_CIP);
+            if(MemRead(cip, instr, MAX_DISASM_BUFFER))
+            {
+                zydis.DisassembleSafe(cip, instr, MAX_DISASM_BUFFER);
+                TraceExecuteRecord(zydis);
+            }
+            GuiOpenTraceFile(fileName);
+            return true;
+        }
+        else
+        {
+            String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+            dprintf(QT_TRANSLATE_NOOP("DBG", "Cannot create trace recording file. GetLastError() = %s.\n"), error.c_str());
+            return false;
+        }
+    }
+    else
+    {
+        if(rtEnabled)
+        {
+            CloseHandle(rtFile);
+            rtPrevInstAvailable = false;
+            rtEnabled = false;
+            dputs(QT_TRANSLATE_NOOP("DBG", "Trace recording stopped."));
+            PLUG_CB_STOPTRACE stopTraceInfo{};
+            stopTraceInfo.reserved = nullptr;
+            plugincbcall(CB_STOPTRACE, &stopTraceInfo);
+        }
+        return true;
+    }
 }
 
 void TraceRecordManager::saveToDb(JSON root)
@@ -296,7 +663,6 @@ void TraceRecordManager::saveToDb(JSON root)
 
 void TraceRecordManager::loadFromDb(JSON root)
 {
-    clear();
     EXCLUSIVE_ACQUIRE(LockTraceRecord);
     // get the root object
     const JSON tracerecord = json_object_get(root, "tracerecord");
@@ -348,7 +714,7 @@ void TraceRecordManager::loadFromDb(JSON root)
                     currentPage.moduleIndex = ~0;
                     key = currentPage.rva;
                 }
-                TraceRecord.insert(std::make_pair(key, currentPage));
+                TraceRecord.emplace(key, currentPage);
             }
             else
                 efree(currentPage.rawPtr, "TraceRecordManager");
@@ -356,7 +722,7 @@ void TraceRecordManager::loadFromDb(JSON root)
     }
 }
 
-unsigned int TraceRecordManager::getModuleIndex(std::string moduleName)
+unsigned int TraceRecordManager::getModuleIndex(const String & moduleName)
 {
     auto iterator = std::find(ModuleNames.begin(), ModuleNames.end(), moduleName);
     if(iterator != ModuleNames.end())
@@ -368,57 +734,43 @@ unsigned int TraceRecordManager::getModuleIndex(std::string moduleName)
     }
 }
 
-void _dbg_dbgtraceexecute(duint CIP)
+bool TraceRecordManager::isTraceRecordingEnabled()
+{
+    return rtEnabled;
+}
+
+void dbgtraceexecute(duint CIP)
 {
     if(TraceRecord.getTraceRecordType(CIP) != TraceRecordManager::TraceRecordType::TraceRecordNone)
     {
-        unsigned char buffer[16];
-        duint size;
-        if(MemRead(CIP, buffer, 16))
+        Zydis instruction;
+        unsigned char data[MAX_DISASM_BUFFER];
+        if(MemRead(CIP, data, MAX_DISASM_BUFFER))
         {
-            BASIC_INSTRUCTION_INFO basicInfo;
-            TraceRecord.increaseInstructionCounter();
-            DbgDisasmFastAt(CIP, &basicInfo);
-            TraceRecord.TraceExecute(CIP, basicInfo.size);
-        }
-        else
-        {
-            duint base = MemFindBaseAddr(CIP, &size);
-            if(CIP - base + 16 > size) // Corner case where CIP is near the end of the page
+            instruction.DisassembleSafe(CIP, data, MAX_DISASM_BUFFER);
+            if(TraceRecord.isTraceRecordingEnabled())
             {
-                size = base + size - CIP;
-                if(MemRead(CIP, buffer, size))
-                {
-                    BASIC_INSTRUCTION_INFO basicInfo;
-                    TraceRecord.increaseInstructionCounter();
-                    DbgDisasmFastAt(CIP, &basicInfo);
-                    TraceRecord.TraceExecute(CIP, basicInfo.size);
-                    return;
-                }
+                TraceRecord.TraceExecute(CIP, instruction.Size());
+                TraceRecord.TraceExecuteRecord(instruction);
             }
-            // if we reaches here, then the executable had executed an invalid address. Don't trace it.
+            else
+            {
+                TraceRecord.TraceExecute(CIP, instruction.Size());
+            }
         }
     }
     else
-        TraceRecord.increaseInstructionCounter();
-}
-
-unsigned int _dbg_dbggetTraceRecordHitCount(duint address)
-{
-    return TraceRecord.getHitCount(address);
-}
-
-TRACERECORDBYTETYPE _dbg_dbggetTraceRecordByteType(duint address)
-{
-    return (TRACERECORDBYTETYPE)TraceRecord.getByteType(address);
-}
-
-bool _dbg_dbgsetTraceRecordType(duint pageAddress, TRACERECORDTYPE type)
-{
-    return TraceRecord.setTraceRecordType(pageAddress, (TraceRecordManager::TraceRecordType)type);
-}
-
-TRACERECORDTYPE _dbg_dbggetTraceRecordType(duint pageAddress)
-{
-    return (TRACERECORDTYPE)TraceRecord.getTraceRecordType(pageAddress);
+    {
+        if(TraceRecord.isTraceRecordingEnabled())
+        {
+            Zydis instruction;
+            unsigned char data[MAX_DISASM_BUFFER];
+            if(MemRead(CIP, data, MAX_DISASM_BUFFER))
+            {
+                instruction.DisassembleSafe(CIP, data, MAX_DISASM_BUFFER);
+                TraceRecord.TraceExecuteRecord(instruction);
+            }
+        }
+    }
+    TraceRecord.increaseInstructionCounter();
 }

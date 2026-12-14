@@ -3,6 +3,7 @@
 #include "console.h"
 #include "variable.h"
 #include "expressionfunctions.h"
+#include <algorithm>
 
 ExpressionParser::Token::Associativity ExpressionParser::Token::associativity() const
 {
@@ -21,6 +22,8 @@ ExpressionParser::Token::Associativity ExpressionParser::Token::associativity() 
     case Type::OperatorAssignSub:
     case Type::OperatorAssignShl:
     case Type::OperatorAssignShr:
+    case Type::OperatorAssignRol:
+    case Type::OperatorAssignRor:
     case Type::OperatorAssignAnd:
     case Type::OperatorAssignXor:
     case Type::OperatorAssignOr:
@@ -35,6 +38,8 @@ ExpressionParser::Token::Associativity ExpressionParser::Token::associativity() 
     case Type::OperatorSub:
     case Type::OperatorShl:
     case Type::OperatorShr:
+    case Type::OperatorRol:
+    case Type::OperatorRor:
     case Type::OperatorAnd:
     case Type::OperatorXor:
     case Type::OperatorOr:
@@ -81,6 +86,8 @@ int ExpressionParser::Token::precedence() const
         return 4;
     case Type::OperatorShl:
     case Type::OperatorShr:
+    case Type::OperatorRol:
+    case Type::OperatorRor:
         return 5;
     case Type::OperatorSmaller:
     case Type::OperatorSmallerEqual:
@@ -110,6 +117,8 @@ int ExpressionParser::Token::precedence() const
     case Type::OperatorAssignSub:
     case Type::OperatorAssignShl:
     case Type::OperatorAssignShr:
+    case Type::OperatorAssignRol:
+    case Type::OperatorAssignRor:
     case Type::OperatorAssignAnd:
     case Type::OperatorAssignXor:
     case Type::OperatorAssignOr:
@@ -128,7 +137,27 @@ ExpressionParser::ExpressionParser(const String & expression)
     : mExpression(fixClosingBrackets(expression)),
       mIsValidExpression(true)
 {
+    const size_t r = 50;
+    mTokens.reserve(r);
+    mCurToken.reserve(r);
+    mIsConstValue = false;
     tokenize();
+#if 0
+    // Print the tokens for debugging
+    dprintf_untranslated("'%s':\n", expression.c_str());
+    for(const auto & token : mTokens)
+    {
+        dprintf_untranslated("  % 2d '%s'\n", token.type(), token.data().c_str());
+    }
+    dprintf_untranslated("\n");
+#endif
+    if(mTokens.size() == 1)
+    {
+        if(mTokens[0].type() == Token::Type::NumericLiteral)
+        {
+            mIsConstValue = true;
+        }
+    }
     shuntingYard();
 }
 
@@ -156,16 +185,28 @@ String ExpressionParser::fixClosingBrackets(const String & expression)
 void ExpressionParser::tokenize()
 {
     size_t stateMemory = 0;
+    auto stateQuote = false;
     auto len = mExpression.length();
+    auto push_token = [this, &stateQuote](char ch)
+    {
+        mCurToken.push_back(ch);
+        mCurTokenQuoted.push_back(stateQuote);
+    };
     for(size_t i = 0; i < len; i++)
     {
         auto ch = mExpression[i];
         switch(ch)
         {
+        case '\"':
+        {
+            stateQuote = !stateQuote;
+        }
+        break;
+
         case '[':
         {
             stateMemory++;
-            mCurToken += ch;
+            push_token(ch);
         }
         break;
 
@@ -173,14 +214,16 @@ void ExpressionParser::tokenize()
         {
             if(stateMemory)
                 stateMemory--;
-            mCurToken += ch;
+            else
+                mIsValidExpression = false;
+            push_token(ch);
         }
         break;
 
         default:
         {
-            if(stateMemory)
-                mCurToken += ch;
+            if(stateMemory || stateQuote)
+                push_token(ch);
             else
             {
                 switch(ch)
@@ -189,10 +232,10 @@ void ExpressionParser::tokenize()
                     addOperatorToken(ch, Token::Type::Comma);
                     break;
                 case '(':
-                    addOperatorToken(ch, Token::Type::OpenBracket);
+                    addOperatorToken(ch, Token::Type::OpenParen);
                     break;
                 case ')':
-                    addOperatorToken(ch, Token::Type::CloseBracket);
+                    addOperatorToken(ch, Token::Type::CloseParen);
                     break;
                 case '~':
                     addOperatorToken(ch, Token::Type::OperatorNot);
@@ -254,7 +297,14 @@ void ExpressionParser::tokenize()
                         addOperatorToken("<=", Token::Type::OperatorSmallerEqual);
                     else if(tryEatNextCh(i, '<'))
                     {
-                        if(tryEatNextCh(i, '='))
+                        if(tryEatNextCh(i, '<'))
+                        {
+                            if(tryEatNextCh(i, '='))
+                                addOperatorToken("<<<=", Token::Type::OperatorAssignRol);
+                            else
+                                addOperatorToken("<<<", Token::Type::OperatorRol);
+                        }
+                        else if(tryEatNextCh(i, '='))
                             addOperatorToken("<<=", Token::Type::OperatorAssignShl);
                         else
                             addOperatorToken("<<", Token::Type::OperatorShl);
@@ -267,7 +317,14 @@ void ExpressionParser::tokenize()
                         addOperatorToken(">=", Token::Type::OperatorBiggerEqual);
                     else if(tryEatNextCh(i, '>'))
                     {
-                        if(tryEatNextCh(i, '='))
+                        if(tryEatNextCh(i, '>'))
+                        {
+                            if(tryEatNextCh(i, '='))
+                                addOperatorToken(">>>=", Token::Type::OperatorAssignRor);
+                            else
+                                addOperatorToken(">>>", Token::Type::OperatorRor);
+                        }
+                        else if(tryEatNextCh(i, '='))
                             addOperatorToken(">>=", Token::Type::OperatorAssignShr);
                         else
                             addOperatorToken(">>", Token::Type::OperatorShr);
@@ -307,7 +364,7 @@ void ExpressionParser::tokenize()
                 case '\t': //ignore tabs
                     break;
                 default:
-                    mCurToken += ch;
+                    push_token(ch);
                     break;
                 }
             }
@@ -316,17 +373,35 @@ void ExpressionParser::tokenize()
         }
     }
     if(mCurToken.length() != 0) //make sure the last token is added
-        mTokens.push_back(Token(mCurToken, Token::Type::Data));
+    {
+        mTokens.push_back(Token(mCurToken, resolveQuotedData()).tryConvertToNumericLiteral());
+        mCurToken.clear();
+        mCurTokenQuoted.clear();
+    }
 }
 
 void ExpressionParser::addOperatorToken(const String & data, Token::Type type)
 {
     if(mCurToken.length()) //add a new data token when there is data in the buffer
     {
-        mTokens.push_back(Token(mCurToken, type == Token::Type::OpenBracket ? Token::Type::Function : Token::Type::Data));
+        if(type == Token::Type::OpenParen)
+        {
+            mTokens.push_back(Token(mCurToken, Token::Type::Function));
+        }
+        else
+        {
+            mTokens.push_back(Token(mCurToken, resolveQuotedData()).tryConvertToNumericLiteral());
+        }
         mCurToken.clear();
+        mCurTokenQuoted.clear();
     }
     mTokens.push_back(Token(data, type)); //add the operator token
+}
+
+ExpressionParser::Token::Type ExpressionParser::resolveQuotedData() const
+{
+    auto allQuoted = std::find(mCurTokenQuoted.begin(), mCurTokenQuoted.end(), false) == mCurTokenQuoted.end();
+    return allQuoted ? Token::Type::QuotedData : Token::Type::Data;
 }
 
 bool ExpressionParser::isUnaryOperator() const
@@ -335,114 +410,138 @@ bool ExpressionParser::isUnaryOperator() const
         return false;
     if(!mTokens.size()) //no tokens before the operator means it is an unary operator
         return true;
-    auto lastToken = mTokens[mTokens.size() - 1];
-    return lastToken.isOperator(); //if the previous operator is a token, the operator is an unary operator
+    auto lastType = mTokens.back().type();
+    //if the previous token is not data or a close bracket, this operator is a unary operator
+    return lastType != Token::Type::Data && lastType != Token::Type::QuotedData && lastType != Token::Type::NumericLiteral && lastType != Token::Type::CloseParen;
 }
 
 void ExpressionParser::shuntingYard()
 {
     //Implementation of Dijkstra's Shunting-yard algorithm (https://en.wikipedia.org/wiki/Shunting-yard_algorithm)
     std::vector<Token> queue;
-    std::stack<Token> stack;
+    std::vector<Token> stack;
+    std::vector<duint> argCount;
     auto len = mTokens.size();
+    queue.reserve(len);
+    stack.reserve(len);
     //process the tokens
     for(size_t i = 0; i < len; i++)
     {
-        auto & token = mTokens[i];
+        const auto & token = mTokens[i]; //Read a token
         switch(token.type())
         {
-        case Token::Type::Data:
+        case Token::Type::Data: //If the token is a number, then push it to the output queue.
+        case Token::Type::QuotedData:
+        case Token::Type::NumericLiteral:
             queue.push_back(token);
             break;
-        case Token::Type::Function:
-            stack.push(token);
-            break;
-        case Token::Type::Comma:
-            while(true)
+        case Token::Type::Function: //If the token is a function token, then push it onto the stack.
+        {
+            stack.push_back(token);
+
+            // Unless the syntax is 'fn()' there is always at least one argument
+            if(i + 2 < mTokens.size() && mTokens[i + 1].type() == Token::Type::OpenParen && mTokens[i + 2].type() == Token::Type::CloseParen)
+                argCount.push_back(0);
+            else
+                argCount.push_back(1);
+        }
+        break;
+        case Token::Type::Comma: //If the token is a function argument separator (e.g., a comma):
+        {
+            while(true) //Until the token at the top of the stack is a left parenthesis, pop operators off the stack onto the output queue.
             {
-                if(stack.empty())  //empty stack = problems
+                if(stack.empty()) //If no left parentheses are encountered, either the separator was misplaced or parentheses were mismatched.
                 {
                     mIsValidExpression = false;
                     return;
                 }
-                auto curToken = stack.top();
-                if(curToken.type() == Token::Type::OpenBracket)
+                const auto & curToken = stack.back();
+                if(curToken.type() == Token::Type::OpenParen)
                     break;
-                stack.pop();
                 queue.push_back(curToken);
+                stack.pop_back();
             }
+
+            if(!argCount.empty()) // A comma increases the argument count
+                argCount.back()++;
+        }
+        break;
+        case Token::Type::OpenParen: //If the token is a left parenthesis (i.e. "("), then push it onto the stack.
+            stack.push_back(token);
             break;
-        case Token::Type::OpenBracket:
-            stack.push(token);
-            break;
-        case Token::Type::CloseBracket:
-            while(true)
+        case Token::Type::CloseParen: //If the token is a right parenthesis (i.e. ")"):
+        {
+            while(true) //Until the token at the top of the stack is a left parenthesis, pop operators off the stack onto the output queue.
             {
-                if(stack.empty()) //empty stack = bracket mismatch
+                if(stack.empty()) //If the stack runs out without finding a left parenthesis, then there are mismatched parentheses.
                 {
                     mIsValidExpression = false;
                     return;
                 }
-                auto curToken = stack.top();
-                stack.pop();
-                if(curToken.type() == Token::Type::OpenBracket) //the bracket is already popped here
+                auto curToken = stack.back();
+                stack.pop_back(); //Pop the left parenthesis from the stack, but not onto the output queue.
+                if(curToken.type() == Token::Type::OpenParen) //the bracket is already popped here
                     break;
                 queue.push_back(curToken);
             }
-            if(!stack.empty() && stack.top().type() == Token::Type::Function)
+            if(!stack.empty() && stack.back().type() == Token::Type::Function) //If the token at the top of the stack is a function token, pop it onto the output queue.
             {
-                queue.push_back(stack.top());
-                stack.pop();
+                // Propagate the argument count as extra information
+                stack.back().setInfo(argCount.back());
+                argCount.pop_back();
+                queue.push_back(stack.back());
+                stack.pop_back();
             }
-            break;
-        default: //operator
-            auto & o1 = token;
-            while(!stack.empty())
+        }
+        break;
+        default: //If the token is an operator, o1, then:
+            const auto & o1 = token;
+            while(!stack.empty()) //while there is an operator token o2, at the top of the operator stack and either
             {
-                auto o2 = stack.top();
+                const auto & o2 = stack.back();
                 if(o2.isOperator() &&
-                        (o1.associativity() == Token::Associativity::LeftToRight && o1.precedence() >= o2.precedence()) ||
-                        (o1.associativity() == Token::Associativity::RightToLeft && o1.precedence() > o2.precedence()))
+                        (o1.associativity() == Token::Associativity::LeftToRight && o1.precedence() >= o2.precedence()) || //o1 is left-associative and its precedence is less than or equal to that of o2, or
+                        (o1.associativity() == Token::Associativity::RightToLeft && o1.precedence() > o2.precedence())) //o1 is right associative, and has precedence less than that of o2,
                 {
-                    queue.push_back(o2);
-                    stack.pop();
+                    queue.push_back(o2); //pop o2 off the operator stack, onto the output queue;
+                    stack.pop_back();
                 }
                 else
                     break;
             }
-            stack.push(o1);
+            stack.push_back(o1); //at the end of iteration push o1 onto the operator stack.
             break;
         }
     }
-    //pop the remaining operators
-    while(!stack.empty())
+    //When there are no more tokens to read:
+    while(!stack.empty()) //While there are still operator tokens in the stack:
     {
-        auto curToken = stack.top();
-        stack.pop();
-        if(curToken.type() == Token::Type::OpenBracket || curToken.type() == Token::Type::CloseBracket)  //brackets on the stack means invalid expression
+        const auto & curToken = stack.back();
+        if(curToken.type() == Token::Type::OpenParen || curToken.type() == Token::Type::CloseParen) //If the operator token on the top of the stack is a parenthesis, then there are mismatched parentheses.
         {
             mIsValidExpression = false;
             return;
         }
-        queue.push_back(curToken);
+        queue.push_back(curToken); //Pop the operator onto the output queue.
+        stack.pop_back();
     }
-    mPrefixTokens = queue;
+    mPrefixTokens = std::move(queue);
 }
 
-#ifdef _WIN64
+#if defined(_WIN64)
 #include <intrin.h>
 
 static unsigned long long umulhi(unsigned long long x, unsigned long long y)
 {
     unsigned __int64 res;
-    _umul128(x, y, &res);
+    (void)_umul128(x, y, &res);
     return res;
 }
 
 static long long mulhi(long long x, long long y)
 {
     __int64 res;
-    _mul128(x, y, &res);
+    (void)_mul128(x, y, &res);
     return res;
 }
 #else
@@ -458,7 +557,7 @@ static int mulhi(int x, int y)
 #endif //_WIN64
 
 template<typename T>
-static bool operation(const ExpressionParser::Token::Type type, const T op1, const T op2, T & result, const bool signedcalc)
+static bool operation(ExpressionParser::Token::Type type, T op1, T op2, T & result, bool signedcalc)
 {
     result = 0;
     switch(type)
@@ -505,6 +604,20 @@ static bool operation(const ExpressionParser::Token::Type type, const T op1, con
         break;
     case ExpressionParser::Token::Type::OperatorShr:
         result = op1 >> op2;
+        break;
+    case ExpressionParser::Token::Type::OperatorRol:
+#ifdef _WIN64
+        result = _rotl64(op1, int(op2) % 64);
+#else
+        result = _rotl(op1, int(op2) % 32);
+#endif
+        break;
+    case ExpressionParser::Token::Type::OperatorRor:
+#ifdef _WIN64
+        result = _rotr64(op1, int(op2) % 64);
+#else
+        result = _rotr(op1, int(op2) % 32);
+#endif
         break;
     case ExpressionParser::Token::Type::OperatorAnd:
         result = op1 & op2;
@@ -578,6 +691,12 @@ static bool getAssignmentOperator(ExpressionParser::Token::Type type, Expression
     case ExpressionParser::Token::Type::OperatorAssignShr:
         result = ExpressionParser::Token::Type::OperatorShr;
         break;
+    case ExpressionParser::Token::Type::OperatorAssignRol:
+        result = ExpressionParser::Token::Type::OperatorRol;
+        break;
+    case ExpressionParser::Token::Type::OperatorAssignRor:
+        result = ExpressionParser::Token::Type::OperatorRor;
+        break;
     case ExpressionParser::Token::Type::OperatorAssignAnd:
         result = ExpressionParser::Token::Type::OperatorAnd;
         break;
@@ -599,17 +718,16 @@ static bool handleAssignment(const char* variable, duint resultv, bool silent, b
         return false;
     bool destIsVar = false;
     duint temp;
-    //TODO: implement destIsVar without retrieving the value
-    valfromstring_noexpr(variable, &temp, true, false, nullptr, &destIsVar, nullptr); //there is no return check on this because the destination might not exist yet
+    valfromstring_noexpr(variable, &temp, true, true, nullptr, &destIsVar, nullptr); //there is no return check on this because the destination might not exist yet
     if(!destIsVar)
         destIsVar = vargettype(variable, nullptr);
-    if(!destIsVar || !valtostring(variable, resultv, true))
+    if(!destIsVar || !valsetscalar(variable, resultv, true))
     {
         duint value;
-        if(valfromstring(variable, &value))    //if the var is a value already it's an invalid destination
+        if(valrequiresbuffer(variable) || valfromstring(variable, &value)) //if the var is a value already it's an invalid destination
         {
             if(!silent)
-                dprintf("invalid dest \"%s\"\n", variable);
+                dprintf(QT_TRANSLATE_NOOP("DBG", "invalid dest \"%s\"\n"), variable);
             return false;
         }
         varnew(variable, resultv, VAR_USER);
@@ -631,6 +749,8 @@ static bool evalOperation(ExpressionParser::Token::Type type, const ExpressionPa
     case ExpressionParser::Token::Type::OperatorAssignSub:
     case ExpressionParser::Token::Type::OperatorAssignShl:
     case ExpressionParser::Token::Type::OperatorAssignShr:
+    case ExpressionParser::Token::Type::OperatorAssignRol:
+    case ExpressionParser::Token::Type::OperatorAssignRor:
     case ExpressionParser::Token::Type::OperatorAssignAnd:
     case ExpressionParser::Token::Type::OperatorAssignXor:
     case ExpressionParser::Token::Type::OperatorAssignOr:
@@ -692,6 +812,8 @@ static bool evalOperation(ExpressionParser::Token::Type type, const ExpressionPa
     default:
     {
         duint op1v, op2v;
+        if(op1.isString || op2.isString)
+            return false;
         if(!op1.DoEvaluate(op1v, silent, baseonly) || !op2.DoEvaluate(op2v, silent, baseonly))
             return false;
         T resultv;
@@ -716,10 +838,37 @@ bool ExpressionParser::signedOperation(Token::Type type, const EvalValue & op1, 
 
 bool ExpressionParser::Calculate(duint & value, bool signedcalc, bool allowassign, bool silent, bool baseonly, int* value_size, bool* isvar, bool* hexonly) const
 {
-    value = 0;
+    if(mIsConstValue && mTokens[0].type() == Token::Type::NumericLiteral)
+    {
+        // Just a number, optimize this very common case for tracing performance
+        value = mTokens[0].info();
+        if(isvar)
+            *isvar = false;
+        if(value_size)
+            *value_size = sizeof(duint);
+        if(hexonly)
+            *hexonly = false;
+        return true;
+    }
+    EvalValue evalue(0);
+    if(!Calculate(evalue, signedcalc, allowassign, silent, baseonly, value_size, isvar, hexonly))
+        return false;
+
+    if(evalue.isString)
+    {
+        if(!silent)
+            dprintf(QT_TRANSLATE_NOOP("DBG", "Expression evaluated to a string: \"%s\"\n"), StringUtils::Escape(evalue.data).c_str());
+        return false;
+    }
+    return evalue.DoEvaluate(value, silent, baseonly, value_size, isvar, hexonly);
+}
+
+bool ExpressionParser::Calculate(EvalValue & value, bool signedcalc, bool allowassign, bool silent, bool baseonly, int* value_size, bool* isvar, bool* hexonly) const
+{
     if(!mPrefixTokens.size() || !mIsValidExpression)
         return false;
-    std::stack<EvalValue> stack;
+    std::vector<EvalValue> stack;
+    stack.reserve(mPrefixTokens.size());
     //calculate the result from the RPN queue
     for(const auto & token : mPrefixTokens)
     {
@@ -740,17 +889,17 @@ bool ExpressionParser::Calculate(duint & value, bool signedcalc, bool allowassig
             case Token::Type::OperatorPrefixDec:
             case Token::Type::OperatorSuffixInc:
             case Token::Type::OperatorSuffixDec:
-                if(stack.size() < 1)
+                if(stack.empty())
                     return false;
-                op1 = stack.top();
-                stack.pop();
+                op1 = stack.back();
+                stack.pop_back();
                 if(signedcalc)
                     operationSuccess = signedOperation(type, op1, op2, result, silent, baseonly, allowassign);
                 else
                     operationSuccess = unsignedOperation(type, op1, op2, result, silent, baseonly, allowassign);
                 if(!operationSuccess)
                     return false;
-                stack.push(result);
+                stack.push_back(result);
                 break;
             case Token::Type::OperatorMul:
             case Token::Type::OperatorHiMul:
@@ -760,6 +909,8 @@ bool ExpressionParser::Calculate(duint & value, bool signedcalc, bool allowassig
             case Token::Type::OperatorSub:
             case Token::Type::OperatorShl:
             case Token::Type::OperatorShr:
+            case Token::Type::OperatorRol:
+            case Token::Type::OperatorRor:
             case Token::Type::OperatorAnd:
             case Token::Type::OperatorXor:
             case Token::Type::OperatorOr:
@@ -781,22 +932,24 @@ bool ExpressionParser::Calculate(duint & value, bool signedcalc, bool allowassig
             case Token::Type::OperatorAssignSub:
             case Token::Type::OperatorAssignShl:
             case Token::Type::OperatorAssignShr:
+            case Token::Type::OperatorAssignRol:
+            case Token::Type::OperatorAssignRor:
             case Token::Type::OperatorAssignAnd:
             case Token::Type::OperatorAssignXor:
             case Token::Type::OperatorAssignOr:
                 if(stack.size() < 2)
                     return false;
-                op2 = stack.top();
-                stack.pop();
-                op1 = stack.top();
-                stack.pop();
+                op2 = stack.back();
+                stack.pop_back();
+                op1 = stack.back();
+                stack.pop_back();
                 if(signedcalc)
                     operationSuccess = signedOperation(type, op1, op2, result, silent, baseonly, allowassign);
                 else
                     operationSuccess = unsignedOperation(type, op1, op2, result, silent, baseonly, allowassign);
                 if(!operationSuccess)
                     return false;
-                stack.push(result);
+                stack.push_back(result);
                 break;
             case Token::Type::Error:
                 return false;
@@ -807,30 +960,223 @@ bool ExpressionParser::Calculate(duint & value, bool signedcalc, bool allowassig
         else if(token.type() == Token::Type::Function)
         {
             const auto & name = token.data();
-            int argc;
-            if(!ExpressionFunctions::GetArgc(name, argc))
-                return false;
-            if(int(stack.size()) < argc)
-                return false;
-            std::vector<duint> argv;
-            argv.resize(argc);
-            for(auto i = 0; i < argc; i++)
+            const auto argCount = token.info();
+            ValueType returnType;
+            std::vector<ValueType> argTypes;
+            if(!ExpressionFunctions::GetType(name, returnType, argTypes))
             {
-                duint arg;
-                if(!stack.top().DoEvaluate(arg, silent, baseonly))
-                    return false;
-                stack.pop();
-                argv[argc - i - 1] = arg;
-            }
-            duint result;
-            if(!ExpressionFunctions::Call(name, argv, result))
+                if(!silent)
+                    dprintf(QT_TRANSLATE_NOOP("DBG", "No such expression function '%s'\n"), name.c_str());
                 return false;
-            stack.push(EvalValue(result));
+            }
+
+            size_t requiredArguments = 0;
+            for(const auto & argType : argTypes)
+            {
+                switch(argType)
+                {
+                case ValueTypeOptionalNumber:
+                case ValueTypeOptionalString:
+                case ValueTypeOptionalAny:
+                    break;
+                default:
+                    requiredArguments++;
+                    break;
+                }
+            }
+
+            auto typeName = [](ValueType t) -> String
+            {
+                switch(t)
+                {
+                case ValueTypeOptionalNumber:
+                case ValueTypeNumber:
+                    return GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "number"));
+                case ValueTypeOptionalString:
+                case ValueTypeString:
+                    return GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "string"));
+                case ValueTypeOptionalAny:
+                case ValueTypeAny:
+                    return GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "any"));
+                }
+                return GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "invalid"));
+            };
+
+            auto makeSignature = [&]()
+            {
+                String signature = name;
+                signature += "(";
+                for(size_t j = 0; j < argTypes.size(); j++)
+                {
+                    if(j == requiredArguments)
+                    {
+                        signature += "[";
+                    }
+                    if(j > 0)
+                    {
+                        signature += ", ";
+                    }
+                    signature += typeName(argTypes[j]);
+                }
+                if(requiredArguments < argTypes.size())
+                {
+                    signature += "]";
+                }
+                signature += ")";
+                return signature;
+            };
+
+            if(argCount < requiredArguments || argCount > argTypes.size() || stack.size() < argCount)
+            {
+                if(!silent)
+                {
+                    std::string expected;
+                    if(requiredArguments == argTypes.size())
+                        expected = StringUtils::sprintf("%d", (int)requiredArguments);
+                    else
+                        expected = StringUtils::sprintf("%d-%d", (int)requiredArguments, (int)argTypes.size());
+                    dprintf(QT_TRANSLATE_NOOP("DBG", "Bad argument count for expression function %s (expected %s, got %d)!\n"),
+                            makeSignature().c_str(),
+                            expected.c_str(),
+                            (int)argCount
+                           );
+                }
+                return false;
+            }
+
+            std::vector<ExpressionValue> argv;
+            argv.resize(argCount);
+            for(size_t i = 0; i < argCount; i++)
+            {
+                // Get the expected (concrete) argument type
+                auto argType = argTypes[i];
+                switch(argType)
+                {
+                case ValueTypeOptionalNumber:
+                    argType = ValueTypeNumber;
+                    break;
+                case ValueTypeOptionalString:
+                    argType = ValueTypeString;
+                    break;
+                case ValueTypeOptionalAny:
+                    argType = ValueTypeAny;
+                    break;
+                default:
+                    break;
+                }
+
+                auto & argEval = stack[stack.size() - argCount + i];
+                ExpressionValue argValue;
+                if(argEval.isString)
+                {
+                    argValue = { ValueTypeString, 0, StringValue{ argEval.data.c_str(), false } };
+                }
+                else if(argEval.evaluated)
+                {
+                    argValue = { ValueTypeNumber, argEval.value };
+                }
+                else
+                {
+                    duint result;
+                    if(!argEval.DoEvaluate(result, silent, baseonly, value_size, isvar, hexonly))
+                        return false;
+                    argValue = { ValueTypeNumber, result };
+                }
+
+                if(argValue.type != argType && argType != ValueTypeAny)
+                {
+                    if(!silent)
+                    {
+                        String argValueStr;
+                        if(argValue.type == ValueTypeNumber)
+                        {
+                            argValueStr = StringUtils::sprintf("0x%p", argValue.number);
+                        }
+                        else if(argValue.type == ValueTypeString)
+                        {
+                            argValueStr = "\"" + StringUtils::Escape(argValue.string.ptr) + "\"";
+                        }
+                        else
+                        {
+                            argValueStr = "???";
+                        }
+                        dprintf(QT_TRANSLATE_NOOP("DBG", "Expression function %s argument %d/%d (%s) type mismatch (expected %s, got %s)!\n"),
+                                makeSignature().c_str(),
+                                i + 1,
+                                argTypes.size(),
+                                argValueStr.c_str(),
+                                typeName(argType).c_str(),
+                                typeName(argValue.type).c_str()
+                               );
+                    }
+                    return false;
+                }
+
+                argv[i] = argValue;
+            }
+
+            ExpressionValue result = { ValueTypeNumber, 0 };
+            if(!ExpressionFunctions::Call(name, result, argv))
+            {
+                if(!silent)
+                    dprintf(QT_TRANSLATE_NOOP("DBG", "Expression function %s errored!\n"),
+                            makeSignature().c_str()
+                           );
+                return false;
+            }
+
+            // Check the return type
+            switch(result.type)
+            {
+            case ValueTypeNumber:
+            case ValueTypeString:
+                break;
+            default:
+                if(!silent)
+                    dprintf(QT_TRANSLATE_NOOP("DBG", "Expression function %s returned an invalid value!\n"),
+                            makeSignature().c_str()
+                           );
+                return false;
+            }
+
+            // Pop the arguments off the stack
+            // NOTE: Do not move, the string pointers are needed during the call
+            for(size_t i = 0; i < argv.size(); i++)
+            {
+                stack.pop_back();
+            }
+
+            // Push the result on the stack
+            if(result.type == ValueTypeString)
+            {
+                stack.emplace_back(result.string.ptr, true);
+
+                // We can free the string since it was copied into the EvalValue
+                if(result.string.isOwner)
+                    BridgeFree((void*)result.string.ptr);
+            }
+            else
+                stack.emplace_back(result.number);
         }
         else
-            stack.push(EvalValue(token.data()));
+        {
+            switch(token.type())
+            {
+            default:
+            case Token::Type::Data:
+                stack.push_back(EvalValue(token.data(), false));
+                break;
+            case Token::Type::QuotedData:
+                stack.push_back(EvalValue(token.data(), true));
+                break;
+            case Token::Type::NumericLiteral:
+                stack.push_back(EvalValue(token.info()));
+                break;
+            }
+        }
     }
     if(stack.size() != 1) //there should only be one value left on the stack
         return false;
-    return stack.top().DoEvaluate(value, silent, baseonly, value_size, isvar, hexonly);
+    value = stack.back();
+    return true;
 }

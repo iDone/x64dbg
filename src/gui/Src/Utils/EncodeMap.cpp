@@ -1,6 +1,12 @@
 #include "EncodeMap.h"
+#include "Bridge.h"
 
-EncodeMap::EncodeMap(QObject* parent) : QObject(parent), mBase(0), mSize(0), mBuffer(nullptr)
+EncodeMap::EncodeMap(QObject* parent)
+    : QObject(parent),
+      mBase(0),
+      mSize(0),
+      mBuffer(nullptr),
+      mBufferSize(0)
 {
 }
 
@@ -12,13 +18,22 @@ EncodeMap::~EncodeMap()
 
 void EncodeMap::setMemoryRegion(duint addr)
 {
-    mBase = DbgMemFindBaseAddr(addr, &mSize);
+    duint size = 0;
+    auto base = DbgMemFindBaseAddr(addr, &size);
+
+    if(mBuffer)
+    {
+        DbgReleaseEncodeTypeBuffer(mBuffer);
+        mBuffer = nullptr;
+    }
+
+    mBase = base;
+    mSize = size;
+    mBufferSize = 0;
     if(!mBase)
         return;
 
-    if(mBuffer)
-        DbgReleaseEncodeTypeBuffer(mBuffer);
-    mBuffer = (byte*)DbgGetEncodeTypeBuffer(addr);
+    mBuffer = (uint8_t*)DbgGetEncodeTypeBuffer(addr, &mBufferSize);
 }
 
 void EncodeMap::setDataType(duint va, ENCODETYPE type)
@@ -35,7 +50,8 @@ void EncodeMap::setDataType(duint va, duint size, ENCODETYPE type)
 
 void EncodeMap::delRange(duint start, duint size)
 {
-    DbgDelEncodeTypeRange(start, size);
+    if(size)
+        DbgDelEncodeTypeRange(start, start + size - 1);
 }
 
 void EncodeMap::delSegment(duint va)
@@ -43,14 +59,15 @@ void EncodeMap::delSegment(duint va)
     DbgDelEncodeTypeSegment(va);
     if(mBuffer && va >= mBase && va < mBase + mSize)
     {
-        mBuffer = nullptr;
         DbgReleaseEncodeTypeBuffer(mBuffer);
+        mBuffer = nullptr;
+        mBufferSize = 0;
     }
 }
 
 ENCODETYPE EncodeMap::getDataType(duint addr)
 {
-    if(!mBuffer || !inRange(addr))
+    if(!mBuffer || !inBufferRange(addr))
         return enc_unknown;
 
     return ENCODETYPE(mBuffer[addr - mBase]);
@@ -58,12 +75,10 @@ ENCODETYPE EncodeMap::getDataType(duint addr)
 
 duint EncodeMap::getDataSize(duint addr, duint codesize)
 {
-    if(!mBuffer || !inRange(addr))
+    if(!mBuffer || !inBufferRange(addr))
         return codesize;
 
-    duint offset = addr - mBase;
-
-    auto type = ENCODETYPE(mBuffer[offset]);
+    auto type = ENCODETYPE(mBuffer[addr - mBase]);
 
     auto datasize = getEncodeTypeSize(type);
     if(isCode(type))
